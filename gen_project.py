@@ -42,13 +42,13 @@ project_debug = uid("config:project:Debug")
 project_release = uid("config:project:Release")
 assets_buildfile = uid("buildfile:Assets.xcassets")
 assets_ref = uid("fileref:Assets.xcassets")
-# YOLO11n-seg 试识别模型（2026-12-12）：Ultralytics 官方 v8.3.0 预导出
-# INT8，原名 yolo11n-seg.mlpackage，工程内改稳定名 YOLO11nSeg.mlpackage
-# （核验记录在 hidden_files/yolo-model/YOLO11n-seg-CoreML-核验说明.md；
+# YOLO26n-seg 试识别模型（2026-12-17 更新）：Ultralytics 官方 v8.3.0 预导出
+# INT8，原名 yolo26n-seg.mlpackage，工程内改稳定名 YOLO26nSeg.mlpackage
+# （核验记录在 hidden_files/yolo26-model/；旧 YOLO11 备份可回滚；
 # AGPL-3.0，个人试识别，闭源发布前须先定许可证）。放 Compile Sources：
 # Xcode 编译期把 .mlpackage 编成 .mlmodelc 进 App 包；运行时双查找
 # （先 .mlmodelc 后 .mlpackage），装机须查 .app 产物确认。
-MODEL = "YOLO11nSeg.mlpackage"
+MODEL = "YOLO26nSeg.mlpackage"
 model_buildfile = uid("buildfile:" + MODEL)
 model_ref = uid("fileref:" + MODEL)
 

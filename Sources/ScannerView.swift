@@ -545,19 +545,21 @@ func screenRightVector(forward: SIMD3<Float>) -> SIMD3<Float> {
 }
 
 
-// MARK: - YOLO11n-seg 试识别（2026-12-12 用户：「先装 YOLO11n-seg 试识别」）
+// MARK: - YOLO26n-seg 试识别（2026-12-12 装 YOLO11n-seg，2026-12-17 用户：「更新吧」）
 //
 // 模型：Ultralytics 官方 yolo-ios-app v8.3.0 预导出 INT8 分割模型
-// （工程内 YOLO11nSeg.mlpackage，原名 yolo11n-seg.mlpackage，核验记录在
-// 项目 hidden_files/yolo-model/YOLO11n-seg-CoreML-核验说明.md）。
+// （工程内 YOLO26nSeg.mlpackage，原名 yolo26n-seg.mlpackage，核验记录在
+// 项目 hidden_files/yolo26-model/；旧 YOLO11 备份在
+// hidden_files/snapshot-2026-12-17-yolo11-before/，可回滚）。
 // 许可证 AGPL-3.0：当前只是个人试识别；若闭源上架/商用，发布前必须先定
 // 开源、购买企业许可或换宽松许可证模型，不能直接带着它发布。
 // COCO 通用 80 类（人/椅子/桌子/电视等），没有墙、门、柜子，更没有工业
 // 设备类：工业设备可能认错或认不出，界面小字如实说明，绝不宣称工业识别。
 //
 // 口径：默认关；只在扫描页可见 + 真扫描 + 跟踪正常时，约 2 次/秒单飞推理；
-// 自己做 letterbox 直调 CoreML（不用 Vision scaleFit 混坐标口径），解码/
-// NMS/mask 合成全自研（只用了核验说明里的张量形状等接口事实，未拷贝官方
+// 自己做 letterbox 直调 CoreML（不用 Vision scaleFit 混坐标口径）。YOLO26
+// 是 end2end 一对一头：输出 [1,300,38] 已去重，不再做 NMS，只做置信度
+// 过滤；mask 合成自研（只用了张量形状等接口事实，未拷贝官方
 // 示例代码）。深度只认同帧 sceneDepth：没有可靠深度就只画 2D、不编三维
 // 位置；标注只在用户点按钮确认时才写，绝不每帧自动刷标注；不估尺寸。
 //
@@ -565,21 +567,19 @@ func screenRightVector(forward: SIMD3<Float>) -> SIMD3<Float> {
 //   传感器横图 W x H（左上原点）顺时针转正（CIImage .right）成竖屏
 //   pw=H、ph=W；传感器连续坐标 (xs,ys) -> 竖屏 (xp=H-ys, yp=xs)，
 //   归一化后 xp_n = 1-ys_n、yp_n = xs_n（逆：xs_n=yp_n、ys_n=1-xp_n）。
-//   竖屏图 letterbox 进模型 384x640（灰 114 填充、对称 padding）：
-//   gain=min(384/pw,640/ph)，padX=(384-pw*gain)/2，padY=(640-ph*gain)/2；
+//   竖屏图 letterbox 进模型 640x640（灰 114 填充、对称 padding）：
+//   gain=min(640/pw,640/ph)，padX=(640-pw*gain)/2，padY=(640-ph*gain)/2；
 //   模型点回竖屏：xp=(x-padX)/gain，yp=(y-padY)/gain。
 //   预览叠加不猜 ARSCNView 的裁切：选帧时保存该帧
 //   displayTransform(for:.portrait, viewportSize:)（传感器归一化左上原点
 //   -> 视口归一化），overlay 用同一变换；预览尺寸变了旧结果直接不画。
 
 enum YOLORecognitionConfig {
-    static let modelWidth = 384
+    static let modelWidth = 640
     static let modelHeight = 640
     /// 分数阈值（已 sigmoid 的类分数）：0.30，试识别宁可少报不刷屏
     static let confidenceThreshold: Float = 0.30
-    /// 按类 NMS 的 IoU 阈值
-    static let nmsIoUThreshold: CGFloat = 0.5
-    /// 每帧最多画几个（NMS 后按分数降序截断）
+    /// 每帧最多画几个（按分数降序截断）
     static let maximumDetections = 12
     /// 两次选帧最小间隔（秒，帧时间戳口径）：约 2 次/秒
     static let minimumInterval: TimeInterval = 0.5
@@ -623,7 +623,7 @@ enum YOLORecognitionConfig {
     }
 }
 
-/// letterbox 变换（竖屏原图 <-> 模型 384x640），纯数学、独立测试镜像
+/// letterbox 变换（竖屏原图 <-> 模型 640x640），纯数学、独立测试镜像
 struct YOLOLetterbox {
     let portraitWidth: CGFloat
     let portraitHeight: CGFloat
@@ -918,8 +918,8 @@ final class YOLORecognizer: ObservableObject {
         let config = MLModelConfiguration()
         // 相机 App 里别和 GPU 合成抢资源（部署目标 17，ANE 可用）
         config.computeUnits = .cpuAndNeuralEngine
-        var url = Bundle.main.url(forResource: "YOLO11nSeg", withExtension: "mlmodelc")
-        if url == nil, let package = Bundle.main.url(forResource: "YOLO11nSeg",
+        var url = Bundle.main.url(forResource: "YOLO26nSeg", withExtension: "mlmodelc")
+        if url == nil, let package = Bundle.main.url(forResource: "YOLO26nSeg",
                                                      withExtension: "mlpackage") {
             url = try? MLModel.compileModel(at: package)
         }
@@ -931,7 +931,7 @@ final class YOLORecognizer: ObservableObject {
     }
 
     /// 自己做 letterbox：传感器横图顺时针转正 -> 等比缩放 -> 灰 114
-    /// 对称填充到 384x640。CoreImage 是左下原点，但填充上下对称、
+    /// 对称填充到 640x640。CoreImage 是左下原点，但填充上下对称、
     /// 左右对称，翻不翻轴 padding 都一样；图本身方向由 .right 保证
     /// （与照片比对实时画面同一口径）。不做 /255（图内已烘焙）。
     private func letterboxedBuffer(from snapshot: Snapshot,
@@ -995,8 +995,8 @@ final class YOLORecognizer: ObservableObject {
             failThisRound("YOLO 推理失败，本轮识别已停用：\(error.localizedDescription)")
             return
         }
-        // 输出按形状区分，不认导出生成的名字：3 维是检测 [1,116,N]，
-        // 4 维是 mask prototypes [1,32,160,96]
+        // 输出按形状区分，不认导出生成的名字：3 维是检测 [1,300,38]
+        // （end2end：xyxy+置信度+类号+32 系数），4 维是 prototypes [1,32,160,160]
         var detection: MLMultiArray?
         var prototypes: MLMultiArray?
         for name in output.featureNames {
@@ -1087,61 +1087,45 @@ final class YOLORecognizer: ObservableObject {
                                letterbox: YOLOLetterbox,
                                snapshot: Snapshot) -> [YOLORecognitionItem] {
         guard let det = FloatTensor(detection), let proto = FloatTensor(prototypes),
-              det.shape.count == 3, det.shape[0] == 1, det.shape[1] >= 4 + 80,
+              det.shape.count == 3, det.shape[0] == 1, det.shape[2] >= 6,
               proto.shape.count == 4, proto.shape[0] == 1 else { return [] }
-        let channels = det.shape[1]
-        let anchors = det.shape[2]
-        let coefficientCount = min(32, channels - 84, proto.shape[1])
+        let rows = det.shape[1]
+        let coefficientCount = min(32, det.shape[2] - 6, proto.shape[1])
         guard coefficientCount > 0 else { return [] }
-        func detValue(_ channel: Int, _ anchor: Int) -> Float {
-            det.pointer[channel * det.strides[1] + anchor * det.strides[2]]
+        func detValue(_ row: Int, _ column: Int) -> Float {
+            det.pointer[row * det.strides[1] + column * det.strides[2]]
         }
 
-        // 每 anchor 取最高类分数（已 sigmoid，无单独 objectness）
+        // end2end 一对一头已去重：每行 [x1,y1,x2,y2,置信度,类号,32 系数]，
+        // 框是模型输入像素 xyxy；只过滤置信度，不再做 NMS
         var candidates: [Candidate] = []
         let modelRect = CGRect(x: 0, y: 0,
                                width: YOLORecognitionConfig.modelWidth,
                                height: YOLORecognitionConfig.modelHeight)
-        for anchor in 0..<anchors {
-            var bestClass = -1
-            var bestScore: Float = 0
-            for classIndex in 0..<80 {
-                let score = detValue(4 + classIndex, anchor)
-                if score > bestScore { bestScore = score; bestClass = classIndex }
-            }
-            guard bestClass >= 0, bestScore >= YOLORecognitionConfig.confidenceThreshold,
-                  bestScore.isFinite else { continue }
-            // 框已解码：x_center/y_center/width/height，模型输入像素
-            let cx = CGFloat(detValue(0, anchor))
-            let cy = CGFloat(detValue(1, anchor))
-            let w = CGFloat(detValue(2, anchor))
-            let h = CGFloat(detValue(3, anchor))
-            guard cx.isFinite, cy.isFinite, w.isFinite, h.isFinite, w > 1, h > 1 else { continue }
-            let box = CGRect(x: cx - w / 2, y: cy - h / 2, width: w, height: h)
+        for row in 0..<rows {
+            let confidence = detValue(row, 4)
+            guard confidence.isFinite,
+                  confidence >= YOLORecognitionConfig.confidenceThreshold else { continue }
+            let classValue = detValue(row, 5)
+            guard classValue.isFinite else { continue }
+            let classIndex = Int(classValue.rounded())
+            guard (0..<80).contains(classIndex) else { continue }
+            let x1 = CGFloat(detValue(row, 0))
+            let y1 = CGFloat(detValue(row, 1))
+            let x2 = CGFloat(detValue(row, 2))
+            let y2 = CGFloat(detValue(row, 3))
+            guard x1.isFinite, y1.isFinite, x2.isFinite, y2.isFinite,
+                  x2 - x1 > 1, y2 - y1 > 1 else { continue }
+            let box = CGRect(x: x1, y: y1, width: x2 - x1, height: y2 - y1)
                 .intersection(modelRect)
             guard !box.isNull, box.width > 1, box.height > 1 else { continue }
-            let coefficients = (0..<coefficientCount).map { detValue(84 + $0, anchor) }
+            let coefficients = (0..<coefficientCount).map { detValue(row, 6 + $0) }
             guard coefficients.allSatisfy(\.isFinite) else { continue }
-            candidates.append(Candidate(classIndex: bestClass, confidence: bestScore,
+            candidates.append(Candidate(classIndex: classIndex, confidence: confidence,
                                         boxModel: box, coefficients: coefficients))
         }
-
-        // 按类 NMS（IoU 0.5），再全局按分数降序截断到 12
-        var kept: [Candidate] = []
-        for classIndex in Set(candidates.map(\.classIndex)) {
-            let sorted = candidates.filter { $0.classIndex == classIndex }
-                .sorted { $0.confidence > $1.confidence }
-            var classKept: [Candidate] = []
-            for candidate in sorted where !classKept.contains(where: {
-                YOLOFrameGeometry.iou($0.boxModel, candidate.boxModel)
-                    > YOLORecognitionConfig.nmsIoUThreshold
-            }) {
-                classKept.append(candidate)
-            }
-            kept.append(contentsOf: classKept)
-        }
-        kept.sort { $0.confidence > $1.confidence }
-        kept = Array(kept.prefix(YOLORecognitionConfig.maximumDetections))
+        candidates.sort { $0.confidence > $1.confidence }
+        let kept = Array(candidates.prefix(YOLORecognitionConfig.maximumDetections))
 
         var items: [YOLORecognitionItem] = []
         for candidate in kept {

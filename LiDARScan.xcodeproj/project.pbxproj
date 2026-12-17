@@ -20,7 +20,7 @@
 		CF76DF663505C9E6D8D09F01 /* Exporters.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7079E7751398F70AC5F212F /* Exporters.swift */; };
 		D8C52B608A4515AB5D908AEB /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7DD7BB731D5F38852675AA8C /* ContentView.swift */; };
 		FE8B521A2849D781FA2BAE73 /* TrajectoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 155C5486D89EC42E5FAFA542 /* TrajectoryStore.swift */; };
-		1A3EED72BF24D3FF6A54577F /* YOLO11nSeg.mlpackage in Sources */ = {isa = PBXBuildFile; fileRef = 16CA36F8502C0D1F945A0E97 /* YOLO11nSeg.mlpackage */; };
+		1A3EED72BF24D3FF6A54577F /* YOLO26nSeg.mlpackage in Sources */ = {isa = PBXBuildFile; fileRef = 16CA36F8502C0D1F945A0E97 /* YOLO26nSeg.mlpackage */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -38,7 +38,7 @@
 		BA499FFF823193BF9FAF8FBB /* RoutePlanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoutePlanner.swift; sourceTree = "<group>"; };
 		C7079E7751398F70AC5F212F /* Exporters.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Exporters.swift; sourceTree = "<group>"; };
 		DC0E6876BE65767C5F7D86F9 /* PhotoMatchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoMatchView.swift; sourceTree = "<group>"; };
-		16CA36F8502C0D1F945A0E97 /* YOLO11nSeg.mlpackage */ = {isa = PBXFileReference; lastKnownFileType = folder.mlpackage; path = YOLO11nSeg.mlpackage; sourceTree = "<group>"; };
+		16CA36F8502C0D1F945A0E97 /* YOLO26nSeg.mlpackage */ = {isa = PBXFileReference; lastKnownFileType = folder.mlpackage; path = YOLO26nSeg.mlpackage; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -75,7 +75,7 @@
 			isa = PBXGroup;
 			children = (
 				8DCEFA2A1DE34BE770FA106E /* Assets.xcassets */,
-				16CA36F8502C0D1F945A0E97 /* YOLO11nSeg.mlpackage */,
+				16CA36F8502C0D1F945A0E97 /* YOLO26nSeg.mlpackage */,
 				647F22983932505F8226C46F /* Sources */,
 				AE7805B56D1DCAFAA071416F /* Products */,
 			);
@@ -169,7 +169,7 @@
 				0AF66B4E124DDD775E60E781 /* ModelViewer.swift in Sources */,
 				7058A620075B9DFE026FAAA6 /* PanoramaCapture.swift in Sources */,
 				A632D23584D0B2C61D062931 /* PanoramaViewer.swift in Sources */,
-				1A3EED72BF24D3FF6A54577F /* YOLO11nSeg.mlpackage in Sources */,
+				1A3EED72BF24D3FF6A54577F /* YOLO26nSeg.mlpackage in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
