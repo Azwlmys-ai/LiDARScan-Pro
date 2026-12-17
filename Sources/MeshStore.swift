@@ -46,7 +46,7 @@ enum ScanGuidanceConfig {
     static let trailInterval: TimeInterval = 0.5
     static let trailCap = 4000
     static let mapDrawCap = 8000
-    static let demoDrawCap = 22000      // 演示分屏右半真点降采样上限
+    static let demoDrawCap = 80000      // 演示分屏右半真点降采样上限
     static let demoTrailCap = 2000
     static let blueInterval: TimeInterval = 0.2        // 蓝格 5Hz 单飞
     static let blueLifetime: TimeInterval = 0.35       // 过期不画
@@ -559,9 +559,10 @@ final class MeshStore: ObservableObject {
     }
 
     /// 演示分屏真点采样（持锁调用）：按 denseKeys 插入顺序等距抽，
-    /// 覆盖随扫描均匀；只取支持数>=2 的点（单帧飞点不进演示画面），
-    /// 不够时用支持数 1 的补（刚开始扫右半不空白）。抽 2.2 万个点
-    /// 查表，锁内毫秒级；不整表拷贝 densePoints（COW 会拖慢合并）。
+    /// 覆盖随扫描均匀；三轮起不按支持数过滤——真机 27 万稠密点里
+    /// 支持数 1 的占近半，过滤后再经剖切实际只画约 8 千点，像纸屑。
+    /// 飞点只靠 isHiddenFlyer（矛盾计数高嫌疑）控。抽 8 万个点查表，
+    /// 锁内毫秒级；不整表拷贝 densePoints（COW 会拖慢合并）。
     private func demoPointsLocked() -> [DemoPoint] {
         let cap = ScanGuidanceConfig.demoDrawCap
         guard !denseKeys.isEmpty else { return [] }
@@ -570,27 +571,22 @@ final class MeshStore: ObservableObject {
         out.reserveCapacity(min(cap, denseKeys.count))
         // 等距槽位 + 确定性抖动：纯等距会抽中深度图逐行插入的规则
         // 图案，画面出条纹摩尔纹；抖动打散但同数据同结果、不闪烁
-        let step = max(1, denseKeys.count / cap)
         func sampledIndices() -> [Int] {
             guard denseKeys.count > cap else { return Array(denseKeys.indices) }
+            // 按比例分段：旧写法 step=count/cap 取整，cap*step<count 时
+            // 尾部（最新扫到的）整段永不采样，画面缺最新区域
+            let segment = Double(denseKeys.count) / Double(cap)
             return (0..<cap).map { slot in
-                let base = slot * step
+                let base = Int(Double(slot) * segment)
                 let hash = (UInt64(base) &* 2654435761) >> 16
-                return min(base + Int(hash % UInt64(step)), denseKeys.count - 1)
+                let jitter = Int(hash % UInt64(max(1, Int(segment))))
+                return min(base + jitter, denseKeys.count - 1)
             }
         }
-        let indices = sampledIndices()
-        for i in indices where out.count < cap {
-            if let p = densePoints[denseKeys[i]], p.supportCount >= 2,
+        for i in sampledIndices() where out.count < cap {
+            if let p = densePoints[denseKeys[i]],
                !Self.isHiddenFlyer(p, now: now) {
                 out.append(DemoPoint(position: p.position, color: p.color))
-            }
-        }
-        if out.count < 2000 {
-            for i in indices where out.count < cap {
-                if let p = densePoints[denseKeys[i]], p.supportCount < 2 {
-                    out.append(DemoPoint(position: p.position, color: p.color))
-                }
             }
         }
         return out

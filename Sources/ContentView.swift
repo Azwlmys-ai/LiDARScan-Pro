@@ -531,7 +531,7 @@ struct ContentView: View {
                     HStack(spacing: 0) {
                         Spacer()
                         DemoSplitPanel(state: meshStore.guidanceState,
-                                       markers: demoMarkers)
+                                       markers: demoMarkers).equatable()
                             .frame(width: geometry.size.width / 2,
                                    height: max(120, geometry.size.height - 168))
                     }
@@ -1666,15 +1666,19 @@ struct ContentView: View {
 
 
 
-/// 演示分屏右半（2026-12-17 二轮重做）：娃娃屋剖切视角的真点云。
-/// 数据是 2Hz 引导快照里的稠密真点（位置 + 相机真颜色，降采样
-/// 上限见 ScanGuidanceConfig.demoDrawCap），小方点按深度远到近画。
-/// 视角锁扫描起始朝向再偏 22 度斜俯视（38 度），左右方向对应、
-/// 转身画面不乱转；近侧墙低剖切、远侧高剖切（天花板和近墙上半不挡内部，
-/// 远端门墙保留），多层逐层剖切露出每层内部。
-/// 轨迹白线，当前位置黄点带朝向，手动标记橙色序号。没数据明说
-/// 等待，不编。旧版用占用格画彩虹竖段认不出空间，已弃。
-private struct DemoSplitPanel: View {
+/// 演示分屏右半（2026-12-17 三轮，照 Outpost DOT-POV）：相机后上方
+/// 同向透视点云，深度雾近亮青白远灰黑，青色视锥+轨迹，菱形标记。
+/// 数据是 2Hz 引导快照里的稠密真点降采样（上限 demoDrawCap，无支持
+/// 数过滤）。俯视娃娃屋/占用格彩虹条两版都认不出空间，已弃。
+private struct DemoSplitPanel: View, Equatable {
+    // 8 万点 Canvas 只随 2Hz 快照重绘；其它 @Published 触发的
+    // body 重算靠 Equatable 跳过，免得拖卡左半相机画面
+    static func == (lhs: DemoSplitPanel, rhs: DemoSplitPanel) -> Bool {
+        lhs.markers == rhs.markers
+            && lhs.state?.demoDuration == rhs.state?.demoDuration
+            && lhs.state?.demoPoints.count == rhs.state?.demoPoints.count
+            && lhs.state?.camera == rhs.state?.camera
+    }
     let state: ScanGuidanceState?
     let markers: [SIMD3<Float>]
 
@@ -1686,7 +1690,7 @@ private struct DemoSplitPanel: View {
                 Text("点云同步揭示")
                     .font(.caption.weight(.bold))
                 Text(state == nil ? "等待跟踪…"
-                     : "标记 \(markers.count) · 真彩色娃娃屋视角")
+                     : "标记 \(markers.count) · 同向透视")
                     .font(.caption2)
                     .foregroundColor(.white.opacity(0.75))
             }
@@ -1701,206 +1705,126 @@ private struct DemoSplitPanel: View {
 
     private func draw(context: inout GraphicsContext, size: CGSize) {
         guard let state, !state.demoPoints.isEmpty else { return }
-        let points = state.demoPoints
-
-        // 高度范围用分位数，飞点不撑爆剖切面和取景
-        let sortedY = points.map { $0.position.y }.sorted()
-        func percentile(_ sorted: [Float], _ q: Double) -> Float {
-            sorted[min(sorted.count - 1, max(0, Int(Double(sorted.count - 1) * q)))]
+        // DOT-POV 同向透视（对照 Outpost 关键帧）：虚拟相机在真相机
+        // 后上方、与左半同向看，近点大而亮青白、远点小而灰融进黑底
+        // （深度雾），青色视锥+轨迹线，标记菱形带竖杆。不做俯视
+        // 娃娃屋——左右方向对不上，用户认不出是同一个空间。
+        var fwd2 = state.forward
+        if simd_length(fwd2) < 0.1 { fwd2 = state.demoForward }
+        if simd_length(fwd2) < 0.1 { fwd2 = SIMD2<Float>(0, -1) }
+        fwd2 = simd_normalize(fwd2)
+        let fwd = SIMD3<Float>(fwd2.x, 0, fwd2.y)
+        let cam = state.camera
+        let back: Float = state.isObject ? 1.2 : 2.6
+        let eye = cam - fwd * back + SIMD3<Float>(0, state.isObject ? 0.5 : 0.95, 0)
+        let target = cam + fwd * 4 + SIMD3<Float>(0, -0.25, 0)
+        let f = simd_normalize(target - eye)
+        let r = simd_normalize(simd_cross(f, SIMD3<Float>(0, 1, 0)))
+        let u = simd_cross(r, f)
+        let focal = Double(size.height) / 2 / tan(23.0 * Double.pi / 180)
+        let centreX = Double(size.width) / 2
+        let centreY = Double(size.height) * 0.44
+        func project(_ p: SIMD3<Float>) -> (pt: CGPoint, z: Float)? {
+            let rel = p - eye
+            let z = simd_dot(rel, f)
+            guard z > 0.2 else { return nil }
+            return (CGPoint(x: centreX + focal * Double(simd_dot(rel, r) / z),
+                            y: centreY - focal * Double(simd_dot(rel, u) / z)), z)
         }
-        let floorY = percentile(sortedY, 0.02)
-        let topY = percentile(sortedY, 0.98)
-        let spanY = topY - floorY
-        // 多层时按层高取层内高度逐层剖切（层高认不出用 2.8m 估）；
-        // 单层层内高度就是离地高度。扫物件不切。
-        let multiFloor = !state.isObject
-            && (state.floors.count >= 2 || spanY > 4.2)
-        var floorHeight: Float = 2.8
-        if state.floors.count >= 2 {
-            let centres = state.floors.map { $0.centreY }.sorted()
-            let gaps = zip(centres.dropFirst(), centres).map { $0 - $1 }
-                .filter { $0 > 1.8 && $0 < 5 }
-            if !gaps.isEmpty {
-                floorHeight = gaps.sorted()[gaps.count / 2]
-            }
-        }
-
-        // 视角：起始朝向绕竖直轴偏 22 度，俯角 38 度
-        var f = state.demoForward
-        if simd_length(f) < 0.1 { f = state.forward }
-        if simd_length(f) < 0.1 { f = SIMD2<Float>(0, -1) }
-        f = simd_normalize(f)
-        let az = 22.0 * Double.pi / 180.0
-        let fx = Double(f.x) * cos(az) + Double(f.y) * sin(az)
-        let fz = -Double(f.x) * sin(az) + Double(f.y) * cos(az)
-        // 右向 = forward x up；viewForward/viewUp 是俯角旋转后的基
-        let right = (x: -fz, z: fx)
-        let pitch = 38.0 * Double.pi / 180.0
-        let cp = cos(pitch), sp = sin(pitch)
-        // 投影：u 右、v 上、d 深度（越大越远）
-        func project(_ p: SIMD3<Float>) -> (u: Double, v: Double, d: Double) {
-            let x = Double(p.x), y = Double(p.y), z = Double(p.z)
-            let along = x * fx + z * fz
-            return (u: x * right.x + z * right.z,
-                    v: along * sp + y * cp,
-                    d: along * cp - y * sp)
-        }
-
-        struct Dot {
-            let u: Double, v: Double, d: Double
-            let r: Double, g: Double, b: Double
-        }
-        // 近侧低剖切、远侧高剖切：近墙切到约 0.8m 不挡内部，
-        // 远端门墙保留到约 1.75m；深度中位数作分界
-        let projected = points.map { project($0.position) }
-        let medianD = projected.map { $0.d }.sorted()[projected.count / 2]
-        var dots: [Dot] = []
-        dots.reserveCapacity(points.count)
-        for (index, point) in points.enumerated() {
-            let pr = projected[index]
-            var fade = 1.0
-            if !state.isObject {
-                let cutLocal = min(1.75, max(0.8, 1.05 + 0.22 * (pr.d - medianD)))
-                var localY = Double(point.position.y - floorY)
-                if multiFloor {
-                    localY = localY.truncatingRemainder(
-                        dividingBy: Double(floorHeight))
-                    if localY < 0 { localY += Double(floorHeight) }
-                }
-                guard localY <= cutLocal else { continue }
-                fade = min(1.0, max(0.3, (cutLocal - localY) / 0.25))
-            }
-            // 真颜色微提亮（暗处点在黑底上要看得见），近剖切面渐隐
-            func lift(_ c: UInt8) -> Double {
-                min(1.0, pow(Double(c) / 255.0, 0.9) * 1.03)
-            }
-            dots.append(Dot(u: pr.u, v: pr.v, d: pr.d,
-                            r: lift(point.color.x) * fade,
-                            g: lift(point.color.y) * fade,
-                            b: lift(point.color.z) * fade))
-        }
-        guard !dots.isEmpty else { return }
-
-        // 取景：分位数包围盒自适应缩放，水平竖直居中；轨迹和标记
-        // 一并纳入，相机不参与（常在云外，参与会把云挤到一角）
-        let pad = 12.0, topReserve = 64.0
-        let availW = max(40.0, Double(size.width) - pad * 2)
-        let availH = max(40.0, Double(size.height) - topReserve - pad)
-        let sortedU = dots.map { $0.u }.sorted()
-        let sortedV = dots.map { $0.v }.sorted()
-        func pct(_ sorted: [Double], _ q: Double) -> Double {
-            sorted[min(sorted.count - 1, max(0, Int(Double(sorted.count - 1) * q)))]
-        }
-        var loU = pct(sortedU, 0.003), hiU = pct(sortedU, 0.997)
-        var loV = pct(sortedV, 0.003), hiV = pct(sortedV, 0.997)
-        for p in state.demoTrail + markers {
-            let pr = project(p)
-            loU = min(loU, pr.u); hiU = max(hiU, pr.u)
-            loV = min(loV, pr.v); hiV = max(hiV, pr.v)
-        }
-        let spanU = max(0.5, hiU - loU), spanV = max(0.5, hiV - loV)
-        let scale = min(availW / spanU, availH / spanV)
-        let originX = pad + (availW - spanU * scale) / 2
-        let originY = topReserve + (availH - spanV * scale) / 2
-        func screenUV(_ u: Double, _ v: Double) -> CGPoint {
-            CGPoint(x: originX + (u - loU) * scale,
-                    y: originY + (hiV - v) * scale)
-        }
-        func screen(_ p: SIMD3<Float>) -> CGPoint {
-            let pr = project(p)
-            return screenUV(pr.u, pr.v)
-        }
-        func clamped(_ pt: CGPoint) -> CGPoint {
-            CGPoint(x: min(max(pt.x, 12), Double(size.width) - 12),
-                    y: min(max(pt.y, topReserve - 18),
-                           Double(size.height) - 12))
-        }
-
-        // 点绘：深度 12 带（远先画、近后画做遮挡）x 颜色量化 8 档/通道
-        // 分桶批量填充，2 万点也只有几百次 fill；远处略压暗拉开层次
-        let sortedD = dots.map { $0.d }.sorted()
-        let loD = pct(sortedD, 0.01), hiD = pct(sortedD, 0.99)
-        let spanD = max(0.5, hiD - loD)
-        let side = min(3.4, max(2.0,
-            sqrt(availW * availH / Double(dots.count)) * 0.55))
+        // 点绘：16 档深度雾分桶批量填充，远桶先画；点径随透视
         var buckets: [Int: Path] = [:]
-        for dot in dots {
-            let pt = screenUV(dot.u, dot.v)
-            guard pt.x > -4, pt.x < Double(size.width) + 4,
-                  pt.y > topReserve - 22, pt.y < Double(size.height) + 4
-            else { continue }
-            let depthT = min(1.0, max(0.0, (dot.d - loD) / spanD))
-            let band = min(11, Int(depthT * 12))
-            let shade = 1.0 - 0.22 * depthT
-            func quantize(_ c: Double) -> Int {
-                min(7, Int(c * shade * 8))
+        for point in state.demoPoints {
+            let rel = point.position - eye
+            let z = simd_dot(rel, f)
+            guard z > 0.55 else { continue }
+            // 天花板遮挡：虚拟相机上方近处的高点裁掉，远处保留
+            if !state.isObject, point.position.y > cam.y + 0.85, z <= 2.2 {
+                continue
             }
-            let key = band * 512 + quantize(dot.r) * 64
-                + quantize(dot.g) * 8 + quantize(dot.b)
-            var path = buckets[key] ?? Path()
-            path.addRect(CGRect(x: pt.x - side / 2, y: pt.y - side / 2,
+            let x = centreX + focal * Double(simd_dot(rel, r) / z)
+            let y = centreY - focal * Double(simd_dot(rel, u) / z)
+            guard x > -6, x < Double(size.width) + 6,
+                  y > -6, y < Double(size.height) + 6 else { continue }
+            let dist = simd_distance(point.position, cam)
+            let fog = min(1.0, max(0.0, Double(dist - 0.6) / 10.0))
+            let band = min(15, Int(fog * 16))
+            let side = min(3.5, max(0.8, 4.5 / Double(z)))
+            var path = buckets[band] ?? Path()
+            path.addRect(CGRect(x: x - side / 2, y: y - side / 2,
                                 width: side, height: side))
-            buckets[key] = path
+            buckets[band] = path
         }
-        for key in buckets.keys.sorted(by: >) {
-            let colorIndex = key % 512
-            func channel(_ q: Int) -> Double { (Double(q) + 0.5) / 8.0 }
-            context.fill(buckets[key]!,
-                         with: .color(Color(red: channel(colorIndex / 64),
-                                            green: channel((colorIndex / 8) % 8),
-                                            blue: channel(colorIndex % 8))))
+        for band in buckets.keys.sorted(by: >) {
+            let fog = (Double(band) + 0.5) / 16
+            context.fill(buckets[band]!, with: .color(Color(
+                red: 0.80 + (0.26 - 0.80) * fog,
+                green: 0.94 + (0.30 - 0.94) * fog,
+                blue: 0.96 + (0.32 - 0.96) * fog)))
         }
-
-        // 轨迹：黑描边垫底 + 白线，和点云同一映射
+        let cyan = Color(red: 0, green: 0.78, blue: 0.90)
+        // 轨迹青线
         var trailPath = Path()
         var previous: SIMD3<Float>?
         for p in state.demoTrail {
-            let pt = screen(p)
+            guard let pr = project(p) else { previous = nil; continue }
             if let prev = previous, simd_distance(p, prev) <= 1.5 {
-                trailPath.addLine(to: pt)
+                trailPath.addLine(to: pr.pt)
             } else {
-                trailPath.move(to: pt)
+                trailPath.move(to: pr.pt)
             }
             previous = p
         }
-        context.stroke(trailPath, with: .color(.black.opacity(0.65)),
-                       lineWidth: 4)
-        context.stroke(trailPath, with: .color(.white.opacity(0.95)),
-                       lineWidth: 2)
-        for (index, marker) in markers.enumerated() {
-            let pt = clamped(screen(marker))
-            context.fill(Path(ellipseIn: CGRect(x: pt.x - 9, y: pt.y - 9,
-                                                width: 18, height: 18)),
-                         with: .color(.orange))
-            context.draw(Text("\(index + 1)").font(.system(size: 10, weight: .bold))
-                            .foregroundColor(.black),
-                         at: pt)
+        context.stroke(trailPath, with: .color(cyan.opacity(0.9)), lineWidth: 2.5)
+        // 视锥线框：相机点向前张开的梯形
+        if let apex = project(cam) {
+            let right3 = SIMD3<Float>(-fwd.z, 0, fwd.x)
+            let corners = [cam + fwd * 2.3 - right3 * 1.05 + SIMD3<Float>(0, 0.72, 0),
+                           cam + fwd * 2.3 + right3 * 1.05 + SIMD3<Float>(0, 0.72, 0),
+                           cam + fwd * 2.3 + right3 * 1.05 - SIMD3<Float>(0, 0.72, 0),
+                           cam + fwd * 2.3 - right3 * 1.05 - SIMD3<Float>(0, 0.72, 0)]
+            var frustum = Path()
+            for corner in corners {
+                if let pr = project(corner) {
+                    frustum.move(to: apex.pt); frustum.addLine(to: pr.pt)
+                }
+            }
+            let projectedCorners = corners.compactMap { project($0)?.pt }
+            if projectedCorners.count == 4 {
+                frustum.move(to: projectedCorners[0])
+                for pt in projectedCorners.dropFirst() { frustum.addLine(to: pt) }
+                frustum.closeSubpath()
+            }
+            context.stroke(frustum, with: .color(cyan.opacity(0.85)), lineWidth: 1.5)
+            // 菱形标记 + 竖杆到地面
+            let sortedY = state.demoPoints.map { $0.position.y }.sorted()
+            let floorY = sortedY[min(sortedY.count - 1,
+                                     max(0, Int(Double(sortedY.count - 1) * 0.02)))]
+            for (index, marker) in markers.enumerated() {
+                guard let pr = project(marker) else { continue }
+                if let ground = project(SIMD3<Float>(marker.x, floorY, marker.z)) {
+                    var stem = Path()
+                    stem.move(to: pr.pt); stem.addLine(to: ground.pt)
+                    context.stroke(stem, with: .color(.orange.opacity(0.85)),
+                                   lineWidth: 1.5)
+                }
+                var diamond = Path()
+                diamond.move(to: CGPoint(x: pr.pt.x, y: pr.pt.y - 7))
+                diamond.addLine(to: CGPoint(x: pr.pt.x + 5, y: pr.pt.y))
+                diamond.addLine(to: CGPoint(x: pr.pt.x, y: pr.pt.y + 7))
+                diamond.addLine(to: CGPoint(x: pr.pt.x - 5, y: pr.pt.y))
+                diamond.closeSubpath()
+                context.fill(diamond, with: .color(.orange))
+                context.draw(Text("\(index + 1)").font(.system(size: 9, weight: .bold))
+                                .foregroundColor(.orange),
+                             at: CGPoint(x: pr.pt.x + 11, y: pr.pt.y))
+            }
+            context.fill(Path(ellipseIn: CGRect(x: apex.pt.x - 5, y: apex.pt.y - 5,
+                                                width: 10, height: 10)),
+                         with: .color(Color(red: 0.71, green: 0.94, blue: 0.98)))
+            context.stroke(Path(ellipseIn: CGRect(x: apex.pt.x - 5, y: apex.pt.y - 5,
+                                                  width: 10, height: 10)),
+                           with: .color(cyan), lineWidth: 2)
         }
-        // 当前位置：黄点 + 到地面的虚线投影 + 朝向箭头（0.5m）
-        let cam = clamped(screen(state.camera))
-        let ground = clamped(screen(SIMD3<Float>(state.camera.x, floorY,
-                                                 state.camera.z)))
-        var guide = Path()
-        guide.move(to: cam); guide.addLine(to: ground)
-        context.stroke(guide, with: .color(.yellow.opacity(0.4)),
-                       style: StrokeStyle(lineWidth: 1.2, dash: [3, 3]))
-        let forwardLength = simd_length(state.forward)
-        if forwardLength > 0.2 {
-            let dir = state.forward / forwardLength
-            let tip = SIMD3<Float>(state.camera.x + dir.x * 0.5,
-                                   state.camera.y,
-                                   state.camera.z + dir.y * 0.5)
-            var arrow = Path()
-            arrow.move(to: cam)
-            arrow.addLine(to: clamped(screen(tip)))
-            context.stroke(arrow, with: .color(.yellow), lineWidth: 2.5)
-        }
-        context.fill(Path(ellipseIn: CGRect(x: cam.x - 5, y: cam.y - 5,
-                                            width: 10, height: 10)),
-                     with: .color(.yellow))
-        context.stroke(Path(ellipseIn: CGRect(x: cam.x - 5, y: cam.y - 5,
-                                              width: 10, height: 10)),
-                       with: .color(.black), lineWidth: 1.5)
     }
 }
 
