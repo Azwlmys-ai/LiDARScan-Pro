@@ -1,0 +1,349 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		7058A620075B9DFE026FAAA6 /* PanoramaCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0680330C9002DBC43D788464 /* PanoramaCapture.swift */; };
+		A632D23584D0B2C61D062931 /* PanoramaViewer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 328C17208ACF920C743FEDDF /* PanoramaViewer.swift */; };
+		0AF66B4E124DDD775E60E781 /* ModelViewer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0DF88CF857048CC8C85CC7EE /* ModelViewer.swift */; };
+		3DA316256E806C1E2F9F5810 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 8DCEFA2A1DE34BE770FA106E /* Assets.xcassets */; };
+		250D1DDE278B0A9CDA92C243 /* RoutePlanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA499FFF823193BF9FAF8FBB /* RoutePlanner.swift */; };
+		57BB4EDAD1D2BB5ADE262448 /* ScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AED4BEA1E914154776F7DE9 /* ScannerView.swift */; };
+		87BD67E517C1FB069E1F248B /* LiDARScanApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D9E50C599E09E0373BE774C /* LiDARScanApp.swift */; };
+		94D1B31D0653022527291E60 /* MeshStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6F052CECF4B80F90C2CBF40 /* MeshStore.swift */; };
+		C5495973CBCB92F7FE4E3906 /* ColorSampler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15977209E708D6FA6F050473 /* ColorSampler.swift */; };
+		C549C87A31CFF6A72A4EE51E /* PhotoMatchView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC0E6876BE65767C5F7D86F9 /* PhotoMatchView.swift */; };
+		CF76DF663505C9E6D8D09F01 /* Exporters.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7079E7751398F70AC5F212F /* Exporters.swift */; };
+		D8C52B608A4515AB5D908AEB /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7DD7BB731D5F38852675AA8C /* ContentView.swift */; };
+		FE8B521A2849D781FA2BAE73 /* TrajectoryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 155C5486D89EC42E5FAFA542 /* TrajectoryStore.swift */; };
+		1A3EED72BF24D3FF6A54577F /* YOLO11nSeg.mlpackage in Sources */ = {isa = PBXBuildFile; fileRef = 16CA36F8502C0D1F945A0E97 /* YOLO11nSeg.mlpackage */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		0680330C9002DBC43D788464 /* PanoramaCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanoramaCapture.swift; sourceTree = "<group>"; };
+		328C17208ACF920C743FEDDF /* PanoramaViewer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PanoramaViewer.swift; sourceTree = "<group>"; };
+		0DF88CF857048CC8C85CC7EE /* ModelViewer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ModelViewer.swift; sourceTree = "<group>"; };
+		8DCEFA2A1DE34BE770FA106E /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		155C5486D89EC42E5FAFA542 /* TrajectoryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrajectoryStore.swift; sourceTree = "<group>"; };
+		15977209E708D6FA6F050473 /* ColorSampler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ColorSampler.swift; sourceTree = "<group>"; };
+		6AED4BEA1E914154776F7DE9 /* ScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScannerView.swift; sourceTree = "<group>"; };
+		7DD7BB731D5F38852675AA8C /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		9D9E50C599E09E0373BE774C /* LiDARScanApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiDARScanApp.swift; sourceTree = "<group>"; };
+		9FC7D1C20CBF0478EB68F9D6 /* LiDARScan.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = LiDARScan.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A6F052CECF4B80F90C2CBF40 /* MeshStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeshStore.swift; sourceTree = "<group>"; };
+		BA499FFF823193BF9FAF8FBB /* RoutePlanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoutePlanner.swift; sourceTree = "<group>"; };
+		C7079E7751398F70AC5F212F /* Exporters.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Exporters.swift; sourceTree = "<group>"; };
+		DC0E6876BE65767C5F7D86F9 /* PhotoMatchView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoMatchView.swift; sourceTree = "<group>"; };
+		16CA36F8502C0D1F945A0E97 /* YOLO11nSeg.mlpackage */ = {isa = PBXFileReference; lastKnownFileType = folder.mlpackage; path = YOLO11nSeg.mlpackage; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		0B0EAC1C67A2F2EB9E6EB6F7 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		647F22983932505F8226C46F /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				9D9E50C599E09E0373BE774C /* LiDARScanApp.swift */,
+				7DD7BB731D5F38852675AA8C /* ContentView.swift */,
+				6AED4BEA1E914154776F7DE9 /* ScannerView.swift */,
+				A6F052CECF4B80F90C2CBF40 /* MeshStore.swift */,
+				C7079E7751398F70AC5F212F /* Exporters.swift */,
+				15977209E708D6FA6F050473 /* ColorSampler.swift */,
+				155C5486D89EC42E5FAFA542 /* TrajectoryStore.swift */,
+				BA499FFF823193BF9FAF8FBB /* RoutePlanner.swift */,
+				DC0E6876BE65767C5F7D86F9 /* PhotoMatchView.swift */,
+				0DF88CF857048CC8C85CC7EE /* ModelViewer.swift */,
+				0680330C9002DBC43D788464 /* PanoramaCapture.swift */,
+				328C17208ACF920C743FEDDF /* PanoramaViewer.swift */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+		AA0596BBDB4DCC95D5D4F10C = {
+			isa = PBXGroup;
+			children = (
+				8DCEFA2A1DE34BE770FA106E /* Assets.xcassets */,
+				16CA36F8502C0D1F945A0E97 /* YOLO11nSeg.mlpackage */,
+				647F22983932505F8226C46F /* Sources */,
+				AE7805B56D1DCAFAA071416F /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		AE7805B56D1DCAFAA071416F /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				9FC7D1C20CBF0478EB68F9D6 /* LiDARScan.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		54CC8AEFF3EFD5D6CA4BC0CE /* LiDARScan */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 31107D0D11ECF16E15FA6E65 /* Build configuration list for PBXNativeTarget "LiDARScan" */;
+			buildPhases = (
+				9261F04E014268C1FB6C1C5E /* Sources */,
+				0B0EAC1C67A2F2EB9E6EB6F7 /* Frameworks */,
+				B04831CC372489EBF0287850 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = LiDARScan;
+			productName = LiDARScan;
+			productReference = 9FC7D1C20CBF0478EB68F9D6 /* LiDARScan.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		244210E48437B6556980A702 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastUpgradeCheck = 2700;
+				TargetAttributes = {
+					54CC8AEFF3EFD5D6CA4BC0CE = {
+						CreatedOnToolsVersion = 27.2;
+					};
+				};
+			};
+			buildConfigurationList = 9F6B1A7BCFF26D263B843F95 /* Build configuration list for PBXProject "LiDARScan" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				Base,
+			);
+			mainGroup = AA0596BBDB4DCC95D5D4F10C;
+			productRefGroup = AE7805B56D1DCAFAA071416F /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				54CC8AEFF3EFD5D6CA4BC0CE /* LiDARScan */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		B04831CC372489EBF0287850 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				3DA316256E806C1E2F9F5810 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		9261F04E014268C1FB6C1C5E /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				87BD67E517C1FB069E1F248B /* LiDARScanApp.swift in Sources */,
+				D8C52B608A4515AB5D908AEB /* ContentView.swift in Sources */,
+				57BB4EDAD1D2BB5ADE262448 /* ScannerView.swift in Sources */,
+				94D1B31D0653022527291E60 /* MeshStore.swift in Sources */,
+				CF76DF663505C9E6D8D09F01 /* Exporters.swift in Sources */,
+				C5495973CBCB92F7FE4E3906 /* ColorSampler.swift in Sources */,
+				FE8B521A2849D781FA2BAE73 /* TrajectoryStore.swift in Sources */,
+				250D1DDE278B0A9CDA92C243 /* RoutePlanner.swift in Sources */,
+				C549C87A31CFF6A72A4EE51E /* PhotoMatchView.swift in Sources */,
+				0AF66B4E124DDD775E60E781 /* ModelViewer.swift in Sources */,
+				7058A620075B9DFE026FAAA6 /* PanoramaCapture.swift in Sources */,
+				A632D23584D0B2C61D062931 /* PanoramaViewer.swift in Sources */,
+				1A3EED72BF24D3FF6A54577F /* YOLO11nSeg.mlpackage in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		184B519F8E1416CCE38CFFD7 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LOCALIZATION_PREFS_TEST = YES;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+			};
+			name = Debug;
+		};
+		A4F6FDF00412DAC7A3965672 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = LW35FCB574;
+				ENABLE_PREVIEWS = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSCameraUsageDescription = "扫描需要使用相机和激光雷达";
+				INFOPLIST_KEY_UIRequiresFullScreen = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = UIInterfaceOrientationPortrait;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.libo.lidarscan;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_EMBED_LIBRARIES_WITH_INSTALL = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		A824290273A346217D9BE6F4 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++20";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu17;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				VALIDATE_PRODUCT = YES;
+			};
+			name = Release;
+		};
+		D33AAFE35EDBC07AD2F20989 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GENERATE_SWIFT_ASSET_SYMBOL_EXTENSIONS = YES;
+				CODE_SIGN_IDENTITY = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = LW35FCB574;
+				ENABLE_PREVIEWS = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"DEBUG=1",
+					"$(inherited)",
+				);
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSCameraUsageDescription = "扫描需要使用相机和激光雷达";
+				INFOPLIST_KEY_UIRequiresFullScreen = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = UIInterfaceOrientationPortrait;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.libo.lidarscan;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_EMBED_LIBRARIES_WITH_INSTALL = YES;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		31107D0D11ECF16E15FA6E65 /* Build configuration list for PBXNativeTarget "LiDARScan" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				D33AAFE35EDBC07AD2F20989 /* Debug */,
+				A4F6FDF00412DAC7A3965672 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+		9F6B1A7BCFF26D263B843F95 /* Build configuration list for PBXProject "LiDARScan" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				184B519F8E1416CCE38CFFD7 /* Debug */,
+				A824290273A346217D9BE6F4 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Release;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 244210E48437B6556980A702 /* Project object */;
+}
