@@ -496,7 +496,8 @@ private enum GaussianSplatBuilder {
         guard progress(0.03, "播种高斯…") else { return (nil, "已取消") }
 
         // ① 体素聚合播种 + 抽稀到播种上限（口径同上一版原型）。
-        // 起始格按点数估，估不准按实际格数再放大重聚（最多 8 轮）；
+        // 起始格按点数估，估不准按实际种子数放大或缩小重聚
+        // （最多 10 轮），落进上限的 80%-100% 就停；
         // 最后一轮仍超就按格键排序后均匀抽，状态里如实写。
         func aggregate(cell: Float) -> [Seed]? {
             var cells: [SIMD3<Int32>: Cell] = [:]
@@ -543,18 +544,34 @@ private enum GaussianSplatBuilder {
         var cell = max(denseVoxel.isFinite ? denseVoxel : 0.01, 0.002)
         if finite.count > seedCap {
             // 1.75 是经验系数：种子数随格边长约按平方反比涨，
-            // 纯 sqrt 估的起始格太小、要多聚几轮才落到上限附近
-            // （73.9 万点/32 万上限实测起始约 2.7cm、三轮落约 3.0cm）
+            // 纯 sqrt 估的起始格太小、要多聚几轮才落到上限附近。
+            // 但 denseVoxel 本身偏大时（扫房间 2cm）起始格会估过头：
+            // 67.4 万点估出 5.1cm、只播 9.6 万种子（2026-12-17 真机），
+            // 故下面循环种子不足上限 80% 时要缩小格重聚，不能只放大。
             cell *= sqrt(Float(finite.count) / Float(seedCap)) * 1.75
         }
+        // 格边长下限：防稀疏点云种子怎么缩都不涨时死循环；
+        // 5mm 以下已细于激光雷达稠密点间距，再缩只剩空转
+        let cellFloor: Float = 0.005
         var seeds: [Seed] = []
-        for attempt in 0..<8 {
-            guard progress(0.04 + 0.02 * Double(attempt), "播种高斯（格 \(String(format: "%.1f", cell * 100))cm）…")
+        for attempt in 0..<10 {
+            guard progress(0.04 + 0.015 * Double(attempt), "播种高斯（格 \(String(format: "%.1f", cell * 100))cm）…")
             else { return (nil, "已取消") }
             guard let aggregated = aggregate(cell: cell) else { return (nil, "已取消") }
             seeds = aggregated
-            if seeds.count <= seedCap || attempt == 7 { break }
-            cell *= max(1.05, sqrt(Float(seeds.count) / Float(seedCap)))
+            if attempt == 9 { break }
+            if seeds.count > seedCap {
+                cell *= max(1.05, sqrt(Float(seeds.count) / Float(seedCap)))
+            } else if seeds.count < seedCap * 4 / 5, cell > cellFloor,
+                      seeds.count < finite.count {
+                // 种子太少：按平方反比缩格贴近上限。单步最多缩到
+                // 原格的 45%，防种子数对格边长比平方更敏感时一脚
+                // 踩过头、来回震荡；缩过头下一轮放大档会收回来
+                let shrink = max(sqrt(Float(max(seeds.count, 1)) / Float(seedCap)), 0.45)
+                cell = max(cell * shrink, cellFloor)
+            } else {
+                break
+            }
         }
         guard !seeds.isEmpty else { return (nil, "播种后没有有效高斯") }
         var strideCapped = false
