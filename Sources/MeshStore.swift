@@ -46,7 +46,7 @@ enum ScanGuidanceConfig {
     static let trailInterval: TimeInterval = 0.5
     static let trailCap = 4000
     static let mapDrawCap = 8000
-    static let demoDrawCap = 40000      // 演示分屏右半真点降采样上限（四轮真数据定版）
+    static let demoDrawCap = 32000      // 演示分屏右半真点降采样上限（走动轮: 位姿10Hz重绘, 点数让一点）
     static let demoTrailCap = 2000
     static let blueInterval: TimeInterval = 0.2        // 蓝格 5Hz 单飞
     static let blueLifetime: TimeInterval = 0.35       // 过期不画
@@ -72,6 +72,15 @@ struct ScanFloorStatus: Identifiable {
 struct DemoPoint {
     let position: SIMD3<Float>
     let color: SIMD3<UInt8>
+}
+
+/// 演示分屏平滑位姿（走动轮 2026-12-17 21:04 真存档定版）：
+/// 点云仍走 2Hz 引导快照，但相机/朝向单独 10Hz EMA 平滑发布。
+/// 旧版位姿跟快照 2Hz 跳：走动转弯实测 48°/s，一跳就是 24°，
+/// 右半画面整幅甩；平滑后每步约 5°、滞后约 0.15s。
+struct DemoPose: Equatable {
+    let camera: SIMD3<Float>
+    let forward: SIMD2<Float>
 }
 
 /// 一次低频引导快照（后台算好、主线程整份发布；界面不碰点云表）
@@ -147,6 +156,7 @@ final class MeshStore: ObservableObject {
     @Published var dataPulseToken = 0
     /// 楼层/小地图低频快照与蓝格瞬态帧（2026-12-15；HUD 关/清空即清）
     @Published private(set) var guidanceState: ScanGuidanceState?
+    @Published private(set) var demoPose: DemoPose?
     @Published private(set) var blueGridFrame: ScanBlueGridFrame?
     /// 关键帧门控诊断：已收与各拒因计数 + 最近状态（节流发布）
     @Published var gateDiagnostics = "关键帧：已收 0 · 跟踪拒 0 · 太快拒 0 · 模糊拒 0 · 忙丢 0 · 最近 等待"
@@ -415,6 +425,10 @@ final class MeshStore: ObservableObject {
     private var blueBusy = false
     private var lastGuidanceTime: TimeInterval = 0
     private var lastBlueTime: TimeInterval = 0
+    private var demoSmoothCamera: SIMD3<Float>?
+    private var demoSmoothForward = SIMD2<Float>(0, 0)
+    private var demoSmoothTime: TimeInterval = 0
+    private var lastDemoPoseTime: TimeInterval = 0
     private let guidanceQueue = DispatchQueue(label: "com.lidarscan.scan-guidance", qos: .userInitiated)
     private let blueQueue = DispatchQueue(label: "com.lidarscan.blue-grid", qos: .userInitiated)
 
@@ -434,6 +448,7 @@ final class MeshStore: ObservableObject {
                 if !self.isHUDEnabled() {
                     self.centerDistance = nil
                     self.guidanceState = nil
+                    self.demoPose = nil
                     self.blueGridFrame = nil
                 }
             }
@@ -543,6 +558,10 @@ final class MeshStore: ObservableObject {
         guidanceForward = SIMD2<Float>(0, 0)
         lastGuidanceTime = 0
         lastBlueTime = 0
+        demoSmoothCamera = nil
+        demoSmoothForward = SIMD2<Float>(0, 0)
+        demoSmoothTime = 0
+        lastDemoPoseTime = 0
     }
 
     private struct GuidanceWork {
@@ -603,6 +622,8 @@ final class MeshStore: ObservableObject {
         let camera = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
         let forward = SIMD2<Float>(-t.columns.2.x, -t.columns.2.z)
         var work: GuidanceWork?
+        var demoPoseToPublish: DemoPose?
+        var demoPoseGeneration = 0
         var blueMode: ScanMode?
         var blueGeneration = 0
         lock.lock()
@@ -615,6 +636,36 @@ final class MeshStore: ObservableObject {
             }
             guidanceCamera = camera
             guidanceForward = forward
+            // 演示分屏平滑跟随（只在分屏开时算，关着零开销）：
+            // EMA 时间常数 0.18s，10Hz 发布；朝下扫水平分量太短时
+            // 保持旧朝向不乱转。位姿与 2Hz 点云快照解耦。
+            if guidanceDemoEnabled, hudEnabledStorage {
+                if let prevCam = demoSmoothCamera, demoSmoothTime > 0 {
+                    let dt = min(0.5, max(0.001, now - demoSmoothTime))
+                    let alpha = Float(1 - exp(-dt / 0.18))
+                    demoSmoothCamera = prevCam + (camera - prevCam) * alpha
+                    if simd_length(forward) >= 0.1 {
+                        let mixed = demoSmoothForward
+                            + (forward - demoSmoothForward) * alpha
+                        if simd_length(mixed) >= 0.05 {
+                            demoSmoothForward = simd_normalize(mixed)
+                        }
+                    }
+                } else {
+                    demoSmoothCamera = camera
+                    if simd_length(forward) >= 0.1 {
+                        demoSmoothForward = simd_normalize(forward)
+                    }
+                }
+                demoSmoothTime = now
+                if now - lastDemoPoseTime >= 0.1,
+                   let smoothCam = demoSmoothCamera {
+                    lastDemoPoseTime = now
+                    demoPoseToPublish = DemoPose(
+                        camera: smoothCam, forward: demoSmoothForward)
+                    demoPoseGeneration = dataGeneration
+                }
+            }
             let last = guidanceTrail.last
             if last == nil || simd_distance(camera, last!.position) >= ScanGuidanceConfig.trailSpacing
                 || now - last!.timestamp >= ScanGuidanceConfig.trailInterval {
@@ -651,6 +702,14 @@ final class MeshStore: ObservableObject {
             blueGeneration = dataGeneration
         }
         lock.unlock()
+        if let demoPoseToPublish {
+            let generation = demoPoseGeneration
+            DispatchQueue.main.async {
+                guard self.currentGeneration == generation,
+                      self.isHUDEnabled() else { return }
+                self.demoPose = demoPoseToPublish
+            }
+        }
         if let work {
             guidanceQueue.async { [weak self] in
                 guard let self else { return }
@@ -2632,7 +2691,7 @@ final class MeshStore: ObservableObject {
         // 落位时再读锁内权威值，排队期间又恢复了（理论上不会）也不误清。
         DispatchQueue.main.async {
             self.isRecoveredReadOnly = self.recoveredReadOnly
-            if self.guidanceState?.generation != resetGenerationValue { self.guidanceState = nil }
+            if self.guidanceState?.generation != resetGenerationValue { self.guidanceState = nil; self.demoPose = nil }
             if self.blueGridFrame?.generation != resetGenerationValue { self.blueGridFrame = nil }
         }
         publishDatasetState()

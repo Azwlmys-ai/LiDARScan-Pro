@@ -531,6 +531,7 @@ struct ContentView: View {
                     HStack(spacing: 0) {
                         Spacer()
                         DemoSplitPanel(state: meshStore.guidanceState,
+                                       pose: meshStore.demoPose,
                                        markers: demoMarkers).equatable()
                             .frame(width: geometry.size.width / 2,
                                    height: max(120, geometry.size.height - 168))
@@ -1666,7 +1667,7 @@ struct ContentView: View {
 
 
 
-/// 演示分屏右半（2026-12-17 四轮，照 Outpost DOT-POV）：相机后上方
+/// 演示分屏右半（2026-12-17 走动轮，照 Outpost DOT-POV）：相机后上方
 /// 同向透视点云，真彩混青白 + 深度雾，青色小视锥+轨迹，菱形标记。
 /// 数据是 2Hz 引导快照里的稠密真点降采样（上限 demoDrawCap，无支持
 /// 数过滤）。参数用用户真存档（345327 点走廊）离线渲染定版：三轮
@@ -1679,11 +1680,13 @@ private struct DemoSplitPanel: View, Equatable {
     // body 重算靠 Equatable 跳过，免得拖卡左半相机画面
     static func == (lhs: DemoSplitPanel, rhs: DemoSplitPanel) -> Bool {
         lhs.markers == rhs.markers
+            && lhs.pose == rhs.pose
             && lhs.state?.demoDuration == rhs.state?.demoDuration
             && lhs.state?.demoPoints.count == rhs.state?.demoPoints.count
             && lhs.state?.camera == rhs.state?.camera
     }
     let state: ScanGuidanceState?
+    let pose: DemoPose?
     let markers: [SIMD3<Float>]
 
     /// 真彩提亮查表：min(1, (c/255)^0.75 * 1.3)，逐点查表免 pow
@@ -1721,23 +1724,28 @@ private struct DemoSplitPanel: View, Equatable {
         // 纵向拉伸，换画面不只占中间一条）。点色 = 真彩与青白各半
         // 再叠深度雾：纯青白分不清木地板/白墙/暗门洞，混真彩才认
         // 得出；雾距 3.5m（旧 10m 在室内等于没雾、全近白）。
-        var fwd2 = state.forward
+        // 走动轮：位姿优先用 10Hz EMA 平滑通道（pose），点云仍是
+        // 2Hz 快照；pose 还没来才退回快照位姿。21:04 走动真存档
+        // (738910 点/275 轨迹/137s) 离线定版：后退 1.4m 升高 0.85m
+        // 俯角约 13°、横向视场 50°、纵向焦距 x1.85 填高窄面板
+        // (旧 44°/x1.35 上部约三成黑空、近墙糊边)。
+        var fwd2 = pose?.forward ?? state.forward
         if simd_length(fwd2) < 0.1 { fwd2 = state.demoForward }
         if simd_length(fwd2) < 0.1 { fwd2 = SIMD2<Float>(0, -1) }
         fwd2 = simd_normalize(fwd2)
         let fwd = SIMD3<Float>(fwd2.x, 0, fwd2.y)
-        let cam = state.camera
-        let back: Float = state.isObject ? 0.7 : 1.2
-        let eye = cam - fwd * back + SIMD3<Float>(0, state.isObject ? 0.4 : 0.75, 0)
+        let cam = pose?.camera ?? state.camera
+        let back: Float = state.isObject ? 0.7 : 1.4
+        let eye = cam - fwd * back + SIMD3<Float>(0, state.isObject ? 0.4 : 0.85, 0)
         let target = cam + fwd * (state.isObject ? 1.5 : 4)
-            + SIMD3<Float>(0, state.isObject ? -0.3 : -0.8, 0)
+            + SIMD3<Float>(0, state.isObject ? -0.3 : -0.5, 0)
         let f = simd_normalize(target - eye)
         let r = simd_normalize(simd_cross(f, SIMD3<Float>(0, 1, 0)))
         let u = simd_cross(r, f)
-        let focal = Double(size.width) / 2 / tan(22.0 * Double.pi / 180)
-        let focalY = focal * 1.35
+        let focal = Double(size.width) / 2 / tan(25.0 * Double.pi / 180)
+        let focalY = focal * 1.85
         let centreX = Double(size.width) / 2
-        let centreY = Double(size.height) * 0.46
+        let centreY = Double(size.height) * 0.41
         func project(_ p: SIMD3<Float>) -> (pt: CGPoint, z: Float)? {
             let rel = p - eye
             let z = simd_dot(rel, f)
@@ -1752,7 +1760,7 @@ private struct DemoSplitPanel: View, Equatable {
         for point in state.demoPoints {
             let rel = point.position - eye
             let z = simd_dot(rel, f)
-            guard z > 0.35 else { continue }
+            guard z > 0.45 else { continue }
             // 天花板遮挡：虚拟相机上方近处的高点裁掉，远处保留
             if !state.isObject, point.position.y > cam.y + 0.7, z <= 1.6 {
                 continue
@@ -1762,30 +1770,38 @@ private struct DemoSplitPanel: View, Equatable {
             guard x > -6, x < Double(size.width) + 6,
                   y > -6, y < Double(size.height) + 6 else { continue }
             let dist = simd_distance(point.position, cam)
-            let fog = min(1.0, max(0.0, Double(dist - 0.4) / 3.5))
+            let fog = min(1.0, max(0.0, Double(dist - 0.4) / 4.5))
             let band = min(7, Int(fog * 8))
             let qr = min(3, Int(Self.demoBrighten[Int(point.color.x)] * 4))
             let qg = min(3, Int(Self.demoBrighten[Int(point.color.y)] * 4))
             let qb = min(3, Int(Self.demoBrighten[Int(point.color.z)] * 4))
-            let key = ((band * 4 + qr) * 4 + qg) * 4 + qb
-            let side = min(2.4, max(0.7, 2.4 / Double(z)))
+            // 近墙压暗：距真相机 <0.7m 的点分三档压暗，走动贴墙时
+            // 不再糊成白团盖住远处（离线走动序列验证）
+            let nearIdx = dist < 0.45 ? 0 : (dist < 0.7 ? 1 : 2)
+            let key = (((band * 4 + qr) * 4 + qg) * 4 + qb) * 3 + nearIdx
+            let side = min(1.9, max(0.7, 1.9 / Double(z)))
             var path = buckets[key] ?? Path()
             path.addRect(CGRect(x: x - side / 2, y: y - side / 2,
                                 width: side, height: side))
             buckets[key] = path
         }
         for key in buckets.keys.sorted(by: >) {
-            let band = key / 64
+            let nearIdx = key % 3
+            let colourKey = key / 3
+            let band = colourKey / 64
             let fog = (Double(band) + 0.5) / 8
-            let tc = [Double((key / 16) % 4), Double((key / 4) % 4),
-                      Double(key % 4)].map { ($0 + 0.5) / 4 }
-            let mono = [0.80 + (0.26 - 0.80) * fog,
-                        0.94 + (0.30 - 0.94) * fog,
-                        0.96 + (0.32 - 0.96) * fog]
+            let tc = [Double((colourKey / 16) % 4), Double((colourKey / 4) % 4),
+                      Double(colourKey % 4)].map { ($0 + 0.5) / 4 }
+            // 青白近端压低、真彩权重提到 0.6：旧各半+近端 0.94
+            // 把白墙/木地板全洗成近白，分不清材质（走动轮）
+            let mono = [0.62 + (0.26 - 0.62) * fog,
+                        0.82 + (0.30 - 0.82) * fog,
+                        0.88 + (0.32 - 0.88) * fog]
             let far = [0.26, 0.30, 0.32]
+            let nearScale = [0.4, 0.7, 1.0][nearIdx]
             let rgb = (0..<3).map {
-                min(1.0, (0.5 * tc[$0] + 0.5 * mono[$0]) * (1 - 0.55 * fog)
-                    + far[$0] * 0.55 * fog)
+                min(1.0, (0.6 * tc[$0] + 0.4 * mono[$0]) * (1 - 0.55 * fog)
+                    + far[$0] * 0.55 * fog) * nearScale
             }
             context.fill(buckets[key]!, with: .color(Color(
                 red: rgb[0], green: rgb[1], blue: rgb[2])))
@@ -1794,7 +1810,9 @@ private struct DemoSplitPanel: View, Equatable {
         // 轨迹青线
         var trailPath = Path()
         var previous: SIMD3<Float>?
-        for p in state.demoTrail {
+        // 轨迹只画最近 80 个样点：全程轨迹走动久了满屏青线横穿
+        // 点云（21:04 存档 275 点实测），截尾后只作来路提示
+        for p in state.demoTrail.suffix(80) {
             guard let pr = project(p) else { previous = nil; continue }
             if let prev = previous, simd_distance(p, prev) <= 1.5 {
                 trailPath.addLine(to: pr.pt)
@@ -1803,15 +1821,15 @@ private struct DemoSplitPanel: View, Equatable {
             }
             previous = p
         }
-        context.stroke(trailPath, with: .color(cyan.opacity(0.75)), lineWidth: 1.8)
+        context.stroke(trailPath, with: .color(cyan.opacity(0.55)), lineWidth: 1.4)
         // 视锥线框：相机点向前 1.1m 的小梯形（旧 2.3m 在窄面板上
         // 横穿整个画面、比点云还抢戏；淡化缩小，只作朝向提示）
         if let apex = project(cam) {
             let right3 = SIMD3<Float>(-fwd.z, 0, fwd.x)
-            let corners = [cam + fwd * 1.1 - right3 * 0.5 + SIMD3<Float>(0, 0.34, 0),
-                           cam + fwd * 1.1 + right3 * 0.5 + SIMD3<Float>(0, 0.34, 0),
-                           cam + fwd * 1.1 + right3 * 0.5 - SIMD3<Float>(0, 0.34, 0),
-                           cam + fwd * 1.1 - right3 * 0.5 - SIMD3<Float>(0, 0.34, 0)]
+            let corners = [cam + fwd * 0.8 - right3 * 0.32 + SIMD3<Float>(0, 0.22, 0),
+                           cam + fwd * 0.8 + right3 * 0.32 + SIMD3<Float>(0, 0.22, 0),
+                           cam + fwd * 0.8 + right3 * 0.32 - SIMD3<Float>(0, 0.22, 0),
+                           cam + fwd * 0.8 - right3 * 0.32 - SIMD3<Float>(0, 0.22, 0)]
             var frustum = Path()
             for corner in corners {
                 if let pr = project(corner) {
@@ -1824,7 +1842,7 @@ private struct DemoSplitPanel: View, Equatable {
                 for pt in projectedCorners.dropFirst() { frustum.addLine(to: pt) }
                 frustum.closeSubpath()
             }
-            context.stroke(frustum, with: .color(cyan.opacity(0.55)), lineWidth: 1.0)
+            context.stroke(frustum, with: .color(cyan.opacity(0.4)), lineWidth: 1.0)
             // 菱形标记 + 竖杆到地面
             let sortedY = state.demoPoints.map { $0.position.y }.sorted()
             let floorY = sortedY[min(sortedY.count - 1,
