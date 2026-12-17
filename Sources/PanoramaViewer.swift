@@ -348,10 +348,14 @@ private let panoramaFeatherMask: UIImage = {
 //
 // 数据安全：只读 MeshStore 快照（fineDenseSnapshot 清理口径 +
 // fusionSnapshot），结果只存本页内存；失败/取消/过热停训/数据被
-// 清空都不动原始点云、融合帧和存档。硬上限保持 12 万：每高斯
-// GPU 112 字节约 13.4 MB、双份下标约 1 MB、训练观测封顶 80 万条
-// 约 30 MB 量级且训完即放；再上调先涨的是 quad 填充率和 CPU 排序，
-// 手机上没有把握，不上调。播种先封 11 万，给致密化留 1 万名额。
+// 清空都不动原始点云、融合帧和存档。硬上限 34 万（2026-12-17
+// 第二轮锐化，73.9 万点存档离线对照定版）：每高斯 GPU 112 字节
+// 约 38 MB、双份下标约 2.7 MB、训练观测仍封顶 80 万条约 30 MB
+// 量级且训完即放。密度涨但 sigma 同比收小，离线实测 quad 填充
+// 反而从 34.7 倍过绘制降到 17.3 倍；涨的是顶点实例数（34 万×6）
+// 和 CPU 深度排序（后台合并、只在相机动时跑），手动驱动不动不画。
+// 播种封 32 万，给致密化留 2 万名额。再往上（43 万档）离线已
+// 颗粒化破洞，不上。
 
 /// 一个各向异性高斯（与 shader 的 SplatIn 同布局：7 个 float4 = 112 字节）
 private struct GaussianSplat {
@@ -402,12 +406,13 @@ private struct GaussianWork {
 
 private enum GaussianSplatBuilder {
     /// 高斯硬上限（理由见文件头：内存 + 填充率 + CPU 排序）
-    static let splatCap = 120_000
+    static let splatCap = 340_000
     /// 播种上限：给致密化留名额，总数仍以 splatCap 封顶。
-    /// 2026-12-17 真机反馈高斯糊：73.9 万点存档离线复现，旧上限
-    /// 10 万逼播种格放大到 5.5cm、sigma 近 3cm；提到 11 万并去掉
-    /// 放大系数里的 1.05 过冲，格落约 5.0cm、种子约 10.5 万。
-    static let seedCap = 110_000
+    /// 2026-12-17 两轮锐化：10 万→11 万（格 5.5→5.0cm）仍糊；
+    /// 第二轮离线对照 17.8/22.7/31.3/43.1 万四档，31.3 万档
+    /// （格约 3.0cm）锐度指标约为 11 万档 3.8 倍且不破洞，
+    /// 43.1 万档颗粒化。故播种封 32 万。
+    static let seedCap = 320_000
     /// 训练关键帧至多 16 张（关键帧本身至多 32 张，按时间均匀抽；
     /// 每多一帧多一轮全高斯投影 + 一次 JPEG 解码，16 张是手机上
     /// 两轮对账都跑得动的量）
@@ -426,10 +431,14 @@ private enum GaussianSplatBuilder {
 
     private struct Cell {
         var positionSum = SIMD3<Float>.zero
-        var colorSum = SIMD3<Float>.zero   // 0-255 口径
         var weight: Float = 0
         var supportSum: Float = 0
         var count = 0
+        /// 代表点颜色（离格中心最近的真实点，0-255 口径）：体素内
+        /// 颜色平均会把边缘洗白，第二轮离线对照代表点色锐度
+        /// 指标再高约 7%、饱和度也回来一截
+        var bestColor = SIMD3<Float>.zero
+        var bestDist2 = Float.greatestFiniteMagnitude
     }
 
     private struct Seed {
@@ -498,25 +507,45 @@ private enum GaussianSplatBuilder {
                 let support = Float(min(max(Int(point.supportCount), 1), 16))
                 var entry = cells[key] ?? Cell()
                 entry.positionSum += point.position * support
-                entry.colorSum += SIMD3<Float>(Float(point.color.x), Float(point.color.y),
-                                               Float(point.color.z)) * support
                 entry.weight += support
                 entry.supportSum += support
                 entry.count += 1
+                let center = (SIMD3<Float>(Float(key.x), Float(key.y), Float(key.z))
+                              + SIMD3<Float>(repeating: 0.5)) * cell
+                let delta = point.position - center
+                let dist2 = simd_dot(delta, delta)
+                if dist2 < entry.bestDist2 {
+                    entry.bestDist2 = dist2
+                    entry.bestColor = SIMD3<Float>(Float(point.color.x),
+                                                   Float(point.color.y),
+                                                   Float(point.color.z))
+                }
                 cells[key] = entry
             }
             return cells.compactMap { key, entry in
                 guard entry.weight > 0, entry.count > 0 else { return nil }
+                // 饱和度微提 1.12（绕亮度）：稠密点颜色本身经多帧
+                // 平均已偏灰，离线对照提饱和不破洞、颜色回来一截；
+                // 有关键帧时训练会再对账覆盖，这只是初值/无帧口径
+                let raw = entry.bestColor
+                let lum = 0.299 * raw.x + 0.587 * raw.y + 0.114 * raw.z
+                let boosted = SIMD3<Float>(
+                    clamp(lum + (raw.x - lum) * 1.12, 0, 255),
+                    clamp(lum + (raw.y - lum) * 1.12, 0, 255),
+                    clamp(lum + (raw.z - lum) * 1.12, 0, 255))
                 return Seed(key: key,
                             position: entry.positionSum / entry.weight,
-                            color: entry.colorSum / entry.weight,
+                            color: boosted,
                             meanSupport: entry.supportSum / Float(entry.count))
             }
         }
 
         var cell = max(denseVoxel.isFinite ? denseVoxel : 0.01, 0.002)
         if finite.count > seedCap {
-            cell *= sqrt(Float(finite.count) / Float(seedCap)) * 1.05
+            // 1.75 是经验系数：种子数随格边长约按平方反比涨，
+            // 纯 sqrt 估的起始格太小、要多聚几轮才落到上限附近
+            // （73.9 万点/32 万上限实测起始约 2.7cm、三轮落约 3.0cm）
+            cell *= sqrt(Float(finite.count) / Float(seedCap)) * 1.75
         }
         var seeds: [Seed] = []
         for attempt in 0..<8 {
@@ -525,7 +554,7 @@ private enum GaussianSplatBuilder {
             guard let aggregated = aggregate(cell: cell) else { return (nil, "已取消") }
             seeds = aggregated
             if seeds.count <= seedCap || attempt == 7 { break }
-            cell *= max(1.15, sqrt(Float(seeds.count) / Float(seedCap)))
+            cell *= max(1.05, sqrt(Float(seeds.count) / Float(seedCap)))
         }
         guard !seeds.isEmpty else { return (nil, "播种后没有有效高斯") }
         var strideCapped = false
@@ -573,18 +602,19 @@ private enum GaussianSplatBuilder {
             let baseSigma: Float
             let opacity: Float
             if neighbors.isEmpty {
-                baseSigma = 0.32 * cell
-                opacity = 0.45
+                baseSigma = 0.26 * cell
+                opacity = 0.55
             } else {
                 let nearest = neighbors.prefix(6)
                 let mean = nearest.reduce(Float(0)) { $0 + $1.distance } / Float(nearest.count)
                 // 糊的主因是 sigma 太大+不透明度太低，层层半透明叠糊；
-                // 离线对照（同存档）sigma 0.52->0.38 倍邻距、不透明度
-                // 抬到 0.72 起，边缘明显收紧且不破洞
-                baseSigma = clamp(0.38 * mean, 0.22 * cell, 0.90 * cell)
+                // 两轮离线对照（同存档）sigma 0.52->0.38->0.30 倍邻距、
+                // 不透明度抬到 0.80 起，边缘收紧且不破洞；再小
+                // （0.26 倍+锐化 2.5）开始颗粒化破洞，不取
+                baseSigma = clamp(0.30 * mean, 0.18 * cell, 0.75 * cell)
                 let neighborFactor = min(1, Float(neighbors.count) / 8)
                 let supportFactor = min(1, max(0, (seeds[i].meanSupport - 1) / 5))
-                opacity = 0.72 + 0.18 * neighborFactor + 0.08 * supportFactor
+                opacity = 0.80 + 0.12 * neighborFactor + 0.06 * supportFactor
             }
             var scales = SIMD3<Float>(repeating: baseSigma)
             var rotation = SIMD4<Float>(1, 0, 0, 0)
@@ -597,9 +627,11 @@ private enum GaussianSplatBuilder {
                     let s1 = sqrt(max(pca.values.y, 0))
                     let s2 = sqrt(max(pca.values.z, 0))
                     let tangentMean = max((s0 + s1) / 2, 1e-6)
+                    // 长切轴拉伸上限 1.7->1.35：椭球沿表面拉太长
+                    // 会把边缘抹开，第二轮一并收
                     scales = SIMD3<Float>(
-                        clamp(baseSigma * clamp(s0 / tangentMean, 0.75, 1.7),
-                              0.15 * cell, 1.8 * cell),
+                        clamp(baseSigma * clamp(s0 / tangentMean, 0.8, 1.35),
+                              0.15 * cell, 1.4 * cell),
                         clamp(baseSigma * clamp(s1 / tangentMean, 0.45, 1.15),
                               0.12 * cell, 1.5 * cell),
                         clamp(baseSigma * clamp(s2 / tangentMean, 0.12, 0.40),
@@ -887,6 +919,9 @@ private enum GaussianSplatBuilder {
         -> (observations: [Observation], framesUsed: Int)? {
         var observations: [Observation] = []
         observations.reserveCapacity(min(maxObservations, works.count * 4))
+        // 高斯涨到 30 万量级后观测总上限不变：单高斯上限降到 4，
+        // 免得前几帧就把 80 万条吃满、后面的帧一条观测都进不来
+        let perSplatCap = works.count > 200_000 ? 4 : maxObservationsPerSplat
         var perSplat = [Int](repeating: 0, count: works.count)
         var framesUsed = 0
         let maxDepth: Float = (mode == .object ? 3.0 : 5.0) + 0.5
@@ -910,7 +945,7 @@ private enum GaussianSplatBuilder {
                                       frame.transform.columns.3.y,
                                       frame.transform.columns.3.z)
             for i in works.indices {
-                if perSplat[i] >= maxObservationsPerSplat { continue }
+                if perSplat[i] >= perSplatCap { continue }
                 if observations.count >= maxObservations { break }
                 let p = works[i].position
                 let cam = view * SIMD4<Float>(p.x, p.y, p.z, 1)
@@ -1663,9 +1698,10 @@ private final class GaussianSplatRenderer: NSObject, MTKViewDelegate {
 
     fragment float4 gaussianSplatFragment(VertexOut in [[stage_in]]) {
         float2 d = in.offset;
-        // 1.5 倍锐化指数：尾巴衰减更快，少一层雾感（离线对照定版；
-        // 等效 sigma 再收约 18%，quad 展开半径不变、不破洞）
-        float power = 1.5f * (-0.5f * (in.conic.x * d.x * d.x + in.conic.z * d.y * d.y)
+        // 2.0 倍锐化指数：尾巴衰减更快，少一层雾感（两轮离线对照
+        // 1.5->2.0 定版；等效 sigma 再收约 29%，quad 展开半径
+        // 不变；2.5 开始颗粒化破洞，不取）
+        float power = 2.0f * (-0.5f * (in.conic.x * d.x * d.x + in.conic.z * d.y * d.y)
                     - in.conic.y * d.x * d.y);
         if (power > 0.0f) { discard_fragment(); }
         float alpha = min(0.99f, in.color.a * exp(power));
