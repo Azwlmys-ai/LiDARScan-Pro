@@ -523,7 +523,7 @@ struct ContentView: View {
                 }
                 .ignoresSafeArea()
             }
-            // 演示分屏右半：黑底点云同步揭示（2Hz 引导快照，降采样
+            // 演示分屏右半：黑底点云同步揭示（2Hz 引导快照，真点降采样
             // 上限见 ScanGuidanceConfig.demoDrawCap）。教练激活时不画，
             // 免得盖住系统引导；底部留给停止/标记行和四张数据卡。
             if demoSplit, !arDiagnostics.coachingActive {
@@ -1666,10 +1666,14 @@ struct ContentView: View {
 
 
 
-/// 演示分屏右半（2026-12-17 宣传片）：黑底斜俯视点云同步揭示。
-/// 数据是 2Hz 引导快照里的全楼已覆盖格（支持数>=2、降采样上限
-/// 9000），不是逐帧稠密点；点按相对起点高度着色，轨迹白线，
-/// 当前位置黄点带朝向，手动标记橙色序号。没数据明说等待，不编。
+/// 演示分屏右半（2026-12-17 二轮重做）：娃娃屋剖切视角的真点云。
+/// 数据是 2Hz 引导快照里的稠密真点（位置 + 相机真颜色，降采样
+/// 上限见 ScanGuidanceConfig.demoDrawCap），小方点按深度远到近画。
+/// 视角锁扫描起始朝向再偏 22 度斜俯视（38 度），左右方向对应、
+/// 转身画面不乱转；近侧墙低剖切、远侧高剖切（天花板和近墙上半不挡内部，
+/// 远端门墙保留），多层逐层剖切露出每层内部。
+/// 轨迹白线，当前位置黄点带朝向，手动标记橙色序号。没数据明说
+/// 等待，不编。旧版用占用格画彩虹竖段认不出空间，已弃。
 private struct DemoSplitPanel: View {
     let state: ScanGuidanceState?
     let markers: [SIMD3<Float>]
@@ -1681,7 +1685,8 @@ private struct DemoSplitPanel: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("点云同步揭示")
                     .font(.caption.weight(.bold))
-                Text(state == nil ? "等待跟踪…" : "标记 \(markers.count) · 按高度着色")
+                Text(state == nil ? "等待跟踪…"
+                     : "标记 \(markers.count) · 真彩色娃娃屋视角")
                     .font(.caption2)
                     .foregroundColor(.white.opacity(0.75))
             }
@@ -1694,125 +1699,158 @@ private struct DemoSplitPanel: View {
         }
     }
 
-    /// 高度着色：按本帧点云真实高度范围归一（地面蓝 -> 顶部红）。
-    /// 旧版按相对相机高度 /18m，房间里绝大多数点在相机下方被钳成
-    /// 纯蓝；自适应范围后一间房也有完整渐变，整栋楼同样铺满。
-    private func heightColor(t: Double) -> Color {
-        Color(hue: 0.66 - 0.66 * min(1.0, max(0.0, t)),
-              saturation: 0.85, brightness: 1.0)
-    }
-
     private func draw(context: inout GraphicsContext, size: CGSize) {
-        guard let state, !state.demoCells.isEmpty else { return }
-        let cell = state.mapCellSize
-        let band = ScanGuidanceConfig.mapBandHeight
-        // 格中心 + 该格实际占据的高度带 [yLo, yHi]
-        var cells: [(x: Float, z: Float, yLo: Float, yHi: Float)] = []
-        cells.reserveCapacity(state.demoCells.count)
-        var minY = Float.greatestFiniteMagnitude
-        var maxY = -Float.greatestFiniteMagnitude
-        for c in state.demoCells {
-            let yLo = Float(c.y) * band
-            let yHi = yLo + band
-            minY = min(minY, yLo); maxY = max(maxY, yHi)
-            cells.append(((Float(c.x) + 0.5) * cell,
-                          (Float(c.z) + 0.5) * cell, yLo, yHi))
-        }
-        let heightSpan = max(1.2, maxY - minY)
-        func colorT(_ y: Float) -> Double { Double((y - minY) / heightSpan) }
+        guard let state, !state.demoPoints.isEmpty else { return }
+        let points = state.demoPoints
 
-        // 取景：右半又窄又高，固定等角投影会把走廊斜切成一条、
-        // 只占上半截。绕竖直轴试 18 个方位角，选投影包围盒在
-        // 可用区里缩放最大（填得最满）的那个；投影本身仍是等角，
-        // 不拉伸。拟合只看点云+轨迹+标记，相机不参与（它常在
-        // 云外，参与会把云挤到一角），画时再钳进画面。
-        let pad = 14.0, topReserve = 64.0
+        // 高度范围用分位数，飞点不撑爆剖切面和取景
+        let sortedY = points.map { $0.position.y }.sorted()
+        func percentile(_ sorted: [Float], _ q: Double) -> Float {
+            sorted[min(sorted.count - 1, max(0, Int(Double(sorted.count - 1) * q)))]
+        }
+        let floorY = percentile(sortedY, 0.02)
+        let topY = percentile(sortedY, 0.98)
+        let spanY = topY - floorY
+        // 多层时按层高取层内高度逐层剖切（层高认不出用 2.8m 估）；
+        // 单层层内高度就是离地高度。扫物件不切。
+        let multiFloor = !state.isObject
+            && (state.floors.count >= 2 || spanY > 4.2)
+        var floorHeight: Float = 2.8
+        if state.floors.count >= 2 {
+            let centres = state.floors.map { $0.centreY }.sorted()
+            let gaps = zip(centres.dropFirst(), centres).map { $0 - $1 }
+                .filter { $0 > 1.8 && $0 < 5 }
+            if !gaps.isEmpty {
+                floorHeight = gaps.sorted()[gaps.count / 2]
+            }
+        }
+
+        // 视角：起始朝向绕竖直轴偏 22 度，俯角 38 度
+        var f = state.demoForward
+        if simd_length(f) < 0.1 { f = state.forward }
+        if simd_length(f) < 0.1 { f = SIMD2<Float>(0, -1) }
+        f = simd_normalize(f)
+        let az = 22.0 * Double.pi / 180.0
+        let fx = Double(f.x) * cos(az) + Double(f.y) * sin(az)
+        let fz = -Double(f.x) * sin(az) + Double(f.y) * cos(az)
+        // 右向 = forward x up；viewForward/viewUp 是俯角旋转后的基
+        let right = (x: -fz, z: fx)
+        let pitch = 38.0 * Double.pi / 180.0
+        let cp = cos(pitch), sp = sin(pitch)
+        // 投影：u 右、v 上、d 深度（越大越远）
+        func project(_ p: SIMD3<Float>) -> (u: Double, v: Double, d: Double) {
+            let x = Double(p.x), y = Double(p.y), z = Double(p.z)
+            let along = x * fx + z * fz
+            return (u: x * right.x + z * right.z,
+                    v: along * sp + y * cp,
+                    d: along * cp - y * sp)
+        }
+
+        struct Dot {
+            let u: Double, v: Double, d: Double
+            let r: Double, g: Double, b: Double
+        }
+        // 近侧低剖切、远侧高剖切：近墙切到约 0.8m 不挡内部，
+        // 远端门墙保留到约 1.75m；深度中位数作分界
+        let projected = points.map { project($0.position) }
+        let medianD = projected.map { $0.d }.sorted()[projected.count / 2]
+        var dots: [Dot] = []
+        dots.reserveCapacity(points.count)
+        for (index, point) in points.enumerated() {
+            let pr = projected[index]
+            var fade = 1.0
+            if !state.isObject {
+                let cutLocal = min(1.75, max(0.8, 1.05 + 0.22 * (pr.d - medianD)))
+                var localY = Double(point.position.y - floorY)
+                if multiFloor {
+                    localY = localY.truncatingRemainder(
+                        dividingBy: Double(floorHeight))
+                    if localY < 0 { localY += Double(floorHeight) }
+                }
+                guard localY <= cutLocal else { continue }
+                fade = min(1.0, max(0.3, (cutLocal - localY) / 0.25))
+            }
+            // 真颜色微提亮（暗处点在黑底上要看得见），近剖切面渐隐
+            func lift(_ c: UInt8) -> Double {
+                min(1.0, pow(Double(c) / 255.0, 0.9) * 1.03)
+            }
+            dots.append(Dot(u: pr.u, v: pr.v, d: pr.d,
+                            r: lift(point.color.x) * fade,
+                            g: lift(point.color.y) * fade,
+                            b: lift(point.color.z) * fade))
+        }
+        guard !dots.isEmpty else { return }
+
+        // 取景：分位数包围盒自适应缩放，水平竖直居中；轨迹和标记
+        // 一并纳入，相机不参与（常在云外，参与会把云挤到一角）
+        let pad = 12.0, topReserve = 64.0
         let availW = max(40.0, Double(size.width) - pad * 2)
         let availH = max(40.0, Double(size.height) - topReserve - pad)
-        var anchors: [SIMD3<Float>] = cells.map {
-            SIMD3<Float>($0.x, ($0.yLo + $0.yHi) / 2, $0.z)
+        let sortedU = dots.map { $0.u }.sorted()
+        let sortedV = dots.map { $0.v }.sorted()
+        func pct(_ sorted: [Double], _ q: Double) -> Double {
+            sorted[min(sorted.count - 1, max(0, Int(Double(sorted.count - 1) * q)))]
         }
-        anchors += state.demoTrail
-        anchors += markers
-        var bestCos = 1.0, bestSin = 0.0, bestScale = -1.0
-        var bestMinU = 0.0, bestMinV = 0.0, bestSpanU = 1.0, bestSpanV = 1.0
-        for step in 0..<18 {
-            let rad = Double(step) * Double.pi / 18.0
-            let cs = cos(rad), sn = sin(rad)
-            var loU = Double.greatestFiniteMagnitude, hiU = -loU
-            var loV = Double.greatestFiniteMagnitude, hiV = -loV
-            for p in anchors {
-                let xr = Double(p.x) * cs + Double(p.z) * sn
-                let zr = -Double(p.x) * sn + Double(p.z) * cs
-                let u = (xr - zr) * 0.866
-                let v = (xr + zr) * 0.38 - Double(p.y)
-                loU = min(loU, u); hiU = max(hiU, u)
-                loV = min(loV, v); hiV = max(hiV, v)
-            }
-            let spanU = max(0.5, hiU - loU), spanV = max(0.5, hiV - loV)
-            let scale = min(availW / spanU, availH / spanV)
-            if scale > bestScale {
-                bestScale = scale; bestCos = cs; bestSin = sn
-                bestMinU = loU; bestMinV = loV
-                bestSpanU = spanU; bestSpanV = spanV
-            }
+        var loU = pct(sortedU, 0.003), hiU = pct(sortedU, 0.997)
+        var loV = pct(sortedV, 0.003), hiV = pct(sortedV, 0.997)
+        for p in state.demoTrail + markers {
+            let pr = project(p)
+            loU = min(loU, pr.u); hiU = max(hiU, pr.u)
+            loV = min(loV, pr.v); hiV = max(hiV, pr.v)
         }
-        let scale = bestScale
-        // 水平、竖直都居中（旧版竖直顶格，下半全黑）
-        let originX = pad + (availW - bestSpanU * scale) / 2
-        let originY = topReserve + (availH - bestSpanV * scale) / 2
+        let spanU = max(0.5, hiU - loU), spanV = max(0.5, hiV - loV)
+        let scale = min(availW / spanU, availH / spanV)
+        let originX = pad + (availW - spanU * scale) / 2
+        let originY = topReserve + (availH - spanV * scale) / 2
+        func screenUV(_ u: Double, _ v: Double) -> CGPoint {
+            CGPoint(x: originX + (u - loU) * scale,
+                    y: originY + (hiV - v) * scale)
+        }
         func screen(_ p: SIMD3<Float>) -> CGPoint {
-            let xr = Double(p.x) * bestCos + Double(p.z) * bestSin
-            let zr = -Double(p.x) * bestSin + Double(p.z) * bestCos
-            let u = (xr - zr) * 0.866
-            let v = (xr + zr) * 0.38 - Double(p.y)
-            return CGPoint(x: originX + (u - bestMinU) * scale,
-                           y: originY + (v - bestMinV) * scale)
+            let pr = project(p)
+            return screenUV(pr.u, pr.v)
         }
         func clamped(_ pt: CGPoint) -> CGPoint {
             CGPoint(x: min(max(pt.x, 12), Double(size.width) - 12),
                     y: min(max(pt.y, topReserve - 18),
                            Double(size.height) - 12))
         }
-        func depth(_ x: Float, _ z: Float) -> Double {
-            (Double(x) * bestCos + Double(z) * bestSin)
-                + (-Double(x) * bestSin + Double(z) * bestCos)
+
+        // 点绘：深度 12 带（远先画、近后画做遮挡）x 颜色量化 8 档/通道
+        // 分桶批量填充，2 万点也只有几百次 fill；远处略压暗拉开层次
+        let sortedD = dots.map { $0.d }.sorted()
+        let loD = pct(sortedD, 0.01), hiD = pct(sortedD, 0.99)
+        let spanD = max(0.5, hiD - loD)
+        let side = min(3.4, max(2.0,
+            sqrt(availW * availH / Double(dots.count)) * 0.55))
+        var buckets: [Int: Path] = [:]
+        for dot in dots {
+            let pt = screenUV(dot.u, dot.v)
+            guard pt.x > -4, pt.x < Double(size.width) + 4,
+                  pt.y > topReserve - 22, pt.y < Double(size.height) + 4
+            else { continue }
+            let depthT = min(1.0, max(0.0, (dot.d - loD) / spanD))
+            let band = min(11, Int(depthT * 12))
+            let shade = 1.0 - 0.22 * depthT
+            func quantize(_ c: Double) -> Int {
+                min(7, Int(c * shade * 8))
+            }
+            let key = band * 512 + quantize(dot.r) * 64
+                + quantize(dot.g) * 8 + quantize(dot.b)
+            var path = buckets[key] ?? Path()
+            path.addRect(CGRect(x: pt.x - side / 2, y: pt.y - side / 2,
+                                width: side, height: side))
+            buckets[key] = path
+        }
+        for key in buckets.keys.sorted(by: >) {
+            let colorIndex = key % 512
+            func channel(_ q: Int) -> Double { (Double(q) + 0.5) / 8.0 }
+            context.fill(buckets[key]!,
+                         with: .color(Color(red: channel(colorIndex / 64),
+                                            green: channel((colorIndex / 8) % 8),
+                                            blue: channel(colorIndex % 8))))
         }
 
-        // 每格按它占据的 0.5m 高度带画竖段（分 3 小段渐变），
-        // 不再只画带中心一个点——旧版墙面因此断成一层层斜纹。
-        // 按深度四分位 x 颜色档分桶批量描边，远的先画。
-        let depths = cells.map { depth($0.x, $0.z) }.sorted()
-        func depthBucket(_ d: Double) -> Int {
-            guard depths.count > 3 else { return 0 }
-            if d <= depths[depths.count / 4] { return 0 }
-            if d <= depths[depths.count / 2] { return 1 }
-            if d <= depths[depths.count * 3 / 4] { return 2 }
-            return 3
-        }
-        let side = min(4.0, max(1.8,
-            sqrt(availW * availH / Double(max(1, cells.count))) * 0.8))
-        var buckets: [Int: Path] = [:]
-        for c in cells {
-            let db = depthBucket(depth(c.x, c.z))
-            for i in 0..<3 {
-                let y0 = c.yLo + band * Float(i) / 3
-                let y1 = c.yLo + band * Float(i + 1) / 3
-                let cb = min(15, Int(colorT((y0 + y1) / 2) * 16))
-                let key = db * 16 + cb
-                var path = buckets[key] ?? Path()
-                path.move(to: screen(SIMD3<Float>(c.x, y0, c.z)))
-                path.addLine(to: screen(SIMD3<Float>(c.x, y1, c.z)))
-                buckets[key] = path
-            }
-        }
-        for key in buckets.keys.sorted() {
-            let t = (Double(key % 16) + 0.5) / 16.0
-            context.stroke(buckets[key]!,
-                           with: .color(heightColor(t: t).opacity(0.92)),
-                           style: StrokeStyle(lineWidth: side,
-                                              lineCap: .round))
-        }
         // 轨迹：黑描边垫底 + 白线，和点云同一映射
         var trailPath = Path()
         var previous: SIMD3<Float>?
@@ -1838,10 +1876,9 @@ private struct DemoSplitPanel: View {
                             .foregroundColor(.black),
                          at: pt)
         }
-        // 当前位置：黄点 + 到地面的虚线投影，位置关系一眼能读；
-        // 朝向箭头缩到 0.5m，点和箭头尖都钳进画面
+        // 当前位置：黄点 + 到地面的虚线投影 + 朝向箭头（0.5m）
         let cam = clamped(screen(state.camera))
-        let ground = clamped(screen(SIMD3<Float>(state.camera.x, minY,
+        let ground = clamped(screen(SIMD3<Float>(state.camera.x, floorY,
                                                  state.camera.z)))
         var guide = Path()
         guide.move(to: cam); guide.addLine(to: ground)
@@ -2386,7 +2423,7 @@ struct SettingsView: View {
                 } header: {
                     Text("扫描引导")
                 } footer: {
-                    Text("楼层是按停留高度认的相对层，不是真楼层号；覆盖偏少/继续补扫是按已扫格数的相对提示，不知道整层面积。小地图空白不一定是洞（弱回波、被挡住也会空白），点小地图可收起。蓝格只提示当前画面刚转过来还没收进去的可收表面，收进去就消失，不是查漏清单；YOLO 识别开着时蓝格自动停，关掉 YOLO 自动回来。演示分屏打开后左半是相机画面、右半黑底点云按高度着色同步揭示、底部四张数据卡，标记按钮只在本次扫描里钉序号位置，不保存、不做语义识别。")
+                    Text("楼层是按停留高度认的相对层，不是真楼层号；覆盖偏少/继续补扫是按已扫格数的相对提示，不知道整层面积。小地图空白不一定是洞（弱回波、被挡住也会空白），点小地图可收起。蓝格只提示当前画面刚转过来还没收进去的可收表面，收进去就消失，不是查漏清单；YOLO 识别开着时蓝格自动停，关掉 YOLO 自动回来。演示分屏打开后左半是相机画面、右半黑底真彩色点云娃娃屋视角同步揭示、底部四张数据卡，标记按钮只在本次扫描里钉序号位置，不保存、不做语义识别。")
                 }
                 Section("轨迹") {
                     Toggle("记录轨迹", isOn: trajectoryRecording)

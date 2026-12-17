@@ -46,7 +46,7 @@ enum ScanGuidanceConfig {
     static let trailInterval: TimeInterval = 0.5
     static let trailCap = 4000
     static let mapDrawCap = 8000
-    static let demoDrawCap = 9000       // 演示分屏右半降采样上限
+    static let demoDrawCap = 22000      // 演示分屏右半真点降采样上限
     static let demoTrailCap = 2000
     static let blueInterval: TimeInterval = 0.2        // 蓝格 5Hz 单飞
     static let blueLifetime: TimeInterval = 0.35       // 过期不画
@@ -68,6 +68,12 @@ struct ScanFloorStatus: Identifiable {
     let label: String
 }
 
+/// 演示分屏右半的一个真点：稠密点云原位置 + 相机真颜色。
+struct DemoPoint {
+    let position: SIMD3<Float>
+    let color: SIMD3<UInt8>
+}
+
 /// 一次低频引导快照（后台算好、主线程整份发布；界面不碰点云表）
 struct ScanGuidanceState {
     let generation: Int
@@ -81,10 +87,12 @@ struct ScanGuidanceState {
     let trail: [SIMD3<Float>]        // 本层独立世界轨迹
     let camera: SIMD3<Float>
     let forward: SIMD2<Float>        // 相机水平朝向（x, z），朝下扫时可能很短
-    // 演示分屏（2026-12-17）：全楼已覆盖格（x, 高度带, z）降采样 +
-    // 全程轨迹 + 起点高度，右半斜俯视按高度着色。只在分屏开时填充，
-    // 关着恒为空数组，不给普通扫描添拷贝。
-    let demoCells: [SIMD3<Int32>]
+    // 演示分屏（2026-12-17 二轮）：稠密真点（位置+真颜色）降采样 +
+    // 全程轨迹 + 起始朝向，右半娃娃屋剖切视角。只在分屏开时填充，
+    // 关着恒为空数组，不给普通扫描添拷贝。旧版用 10cm x 0.5m 高度带
+    // 占用格画竖段，画面是彩虹条、认不出空间，已弃。
+    let demoPoints: [DemoPoint]
+    let demoForward: SIMD2<Float>   // 扫描起始水平朝向（视角锁定，不随转身乱转）
     let demoTrail: [SIMD3<Float>]
     let demoDuration: TimeInterval
     let startY: Float
@@ -396,6 +404,7 @@ final class MeshStore: ObservableObject {
     private var mapCoverage: Set<SIMD3<Int32>> = []
     private var guidanceTrail: [(timestamp: TimeInterval, position: SIMD3<Float>)] = []
     private var guidanceStartY: Float?
+    private var guidanceStartForward: SIMD2<Float>?
     private var guidanceCamera: SIMD3<Float>?
     private var guidanceForward = SIMD2<Float>(0, 0)
     private var guidanceFloorEnabled = true
@@ -529,6 +538,7 @@ final class MeshStore: ObservableObject {
         mapCoverage.removeAll()
         guidanceTrail.removeAll()
         guidanceStartY = nil
+        guidanceStartForward = nil
         guidanceCamera = nil
         guidanceForward = SIMD2<Float>(0, 0)
         lastGuidanceTime = 0
@@ -544,6 +554,46 @@ final class MeshStore: ObservableObject {
         let forward: SIMD2<Float>
         let startY: Float
         let demo: Bool
+        let demoPoints: [DemoPoint]
+        let demoForward: SIMD2<Float>
+    }
+
+    /// 演示分屏真点采样（持锁调用）：按 denseKeys 插入顺序等距抽，
+    /// 覆盖随扫描均匀；只取支持数>=2 的点（单帧飞点不进演示画面），
+    /// 不够时用支持数 1 的补（刚开始扫右半不空白）。抽 2.2 万个点
+    /// 查表，锁内毫秒级；不整表拷贝 densePoints（COW 会拖慢合并）。
+    private func demoPointsLocked() -> [DemoPoint] {
+        let cap = ScanGuidanceConfig.demoDrawCap
+        guard !denseKeys.isEmpty else { return [] }
+        let now = ProcessInfo.processInfo.systemUptime
+        var out: [DemoPoint] = []
+        out.reserveCapacity(min(cap, denseKeys.count))
+        // 等距槽位 + 确定性抖动：纯等距会抽中深度图逐行插入的规则
+        // 图案，画面出条纹摩尔纹；抖动打散但同数据同结果、不闪烁
+        let step = max(1, denseKeys.count / cap)
+        func sampledIndices() -> [Int] {
+            guard denseKeys.count > cap else { return Array(denseKeys.indices) }
+            return (0..<cap).map { slot in
+                let base = slot * step
+                let hash = (UInt64(base) &* 2654435761) >> 16
+                return min(base + Int(hash % UInt64(step)), denseKeys.count - 1)
+            }
+        }
+        let indices = sampledIndices()
+        for i in indices where out.count < cap {
+            if let p = densePoints[denseKeys[i]], p.supportCount >= 2,
+               !Self.isHiddenFlyer(p, now: now) {
+                out.append(DemoPoint(position: p.position, color: p.color))
+            }
+        }
+        if out.count < 2000 {
+            for i in indices where out.count < cap {
+                if let p = densePoints[denseKeys[i]], p.supportCount < 2 {
+                    out.append(DemoPoint(position: p.position, color: p.color))
+                }
+            }
+        }
+        return out
     }
 
     /// 每帧便宜入口（ingestDepth 调）：记位姿/轨迹，到点才派后台。
@@ -563,6 +613,10 @@ final class MeshStore: ObservableObject {
         if recoveredReadOnlyStorage { lock.unlock(); return }
         if trackingNormal, camera.x.isFinite, camera.y.isFinite, camera.z.isFinite {
             if guidanceStartY == nil { guidanceStartY = camera.y }
+            // 演示视角锁起始朝向：等水平分量够大才定（朝下扫时不定）
+            if guidanceStartForward == nil, simd_length(forward) >= 0.35 {
+                guidanceStartForward = forward
+            }
             guidanceCamera = camera
             guidanceForward = forward
             let last = guidanceTrail.last
@@ -584,7 +638,9 @@ final class MeshStore: ObservableObject {
             work = GuidanceWork(generation: dataGeneration, mode: mode,
                                 trail: guidanceTrail, mapCells: mapCoverage,
                                 camera: cam, forward: guidanceForward, startY: startY,
-                                demo: guidanceDemoEnabled)
+                                demo: guidanceDemoEnabled,
+                                demoPoints: guidanceDemoEnabled ? demoPointsLocked() : [],
+                                demoForward: guidanceStartForward ?? guidanceForward)
         }
         // 蓝格门控（规划口径）：跟踪正常/未满/没在合并/不太快/HUD 开/
         // 开关开（YOLO 开时界面把开关有效值压成关，二选一）/5Hz 单飞
@@ -675,18 +731,11 @@ final class MeshStore: ObservableObject {
         let drawn = sorted.count <= ScanGuidanceConfig.mapDrawCap ? sorted
             : (0..<ScanGuidanceConfig.mapDrawCap).map { sorted[$0 * sorted.count / ScanGuidanceConfig.mapDrawCap] }
         let trail = work.trail.map { $0.position }.filter { $0.y >= yLo && $0.y <= yHi }
-        // 演示分屏全楼格表：确定性排序后均匀降采样（保各层都有点，
-        // 不按高度砍掉整层）；关着不算不拷
-        var demoCells: [SIMD3<Int32>] = []
+        // 演示分屏：真点已在锁内采样好（work.demoPoints），这里只算
+        // 全程轨迹和时长；关着不算不拷
         var demoTrail: [SIMD3<Float>] = []
         var demoDuration: TimeInterval = 0
         if work.demo {
-            let all = work.mapCells.sorted {
-                $0.y != $1.y ? $0.y < $1.y : ($0.x != $1.x ? $0.x < $1.x : $0.z < $1.z)
-            }
-            demoCells = all.count <= ScanGuidanceConfig.demoDrawCap ? all
-                : (0..<ScanGuidanceConfig.demoDrawCap).map {
-                    all[$0 * all.count / ScanGuidanceConfig.demoDrawCap] }
             let positions = work.trail.map { $0.position }
             demoTrail = positions.count <= ScanGuidanceConfig.demoTrailCap ? positions
                 : (0..<ScanGuidanceConfig.demoTrailCap).map {
@@ -707,7 +756,8 @@ final class MeshStore: ObservableObject {
             trail: trail,
             camera: work.camera,
             forward: work.forward,
-            demoCells: demoCells,
+            demoPoints: work.demo ? work.demoPoints : [],
+            demoForward: work.demoForward,
             demoTrail: demoTrail,
             demoDuration: demoDuration,
             startY: work.startY)
