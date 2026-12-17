@@ -46,7 +46,7 @@ enum ScanGuidanceConfig {
     static let trailInterval: TimeInterval = 0.5
     static let trailCap = 4000
     static let mapDrawCap = 8000
-    static let demoDrawCap = 80000      // 演示分屏右半真点降采样上限
+    static let demoDrawCap = 40000      // 演示分屏右半真点降采样上限（四轮真数据定版）
     static let demoTrailCap = 2000
     static let blueInterval: TimeInterval = 0.2        // 蓝格 5Hz 单飞
     static let blueLifetime: TimeInterval = 0.35       // 过期不画
@@ -88,7 +88,7 @@ struct ScanGuidanceState {
     let camera: SIMD3<Float>
     let forward: SIMD2<Float>        // 相机水平朝向（x, z），朝下扫时可能很短
     // 演示分屏（2026-12-17 二轮）：稠密真点（位置+真颜色）降采样 +
-    // 全程轨迹 + 起始朝向，右半娃娃屋剖切视角。只在分屏开时填充，
+    // 全程轨迹 + 起始朝向，右半同向透视视角。只在分屏开时填充，
     // 关着恒为空数组，不给普通扫描添拷贝。旧版用 10cm x 0.5m 高度带
     // 占用格画竖段，画面是彩虹条、认不出空间，已弃。
     let demoPoints: [DemoPoint]
