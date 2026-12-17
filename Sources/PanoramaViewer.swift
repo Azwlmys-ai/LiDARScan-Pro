@@ -351,7 +351,7 @@ private let panoramaFeatherMask: UIImage = {
 // 清空都不动原始点云、融合帧和存档。硬上限保持 12 万：每高斯
 // GPU 112 字节约 13.4 MB、双份下标约 1 MB、训练观测封顶 80 万条
 // 约 30 MB 量级且训完即放；再上调先涨的是 quad 填充率和 CPU 排序，
-// 手机上没有把握，不上调。播种先封 10 万，给致密化留 2 万名额。
+// 手机上没有把握，不上调。播种先封 11 万，给致密化留 1 万名额。
 
 /// 一个各向异性高斯（与 shader 的 SplatIn 同布局：7 个 float4 = 112 字节）
 private struct GaussianSplat {
@@ -403,8 +403,11 @@ private struct GaussianWork {
 private enum GaussianSplatBuilder {
     /// 高斯硬上限（理由见文件头：内存 + 填充率 + CPU 排序）
     static let splatCap = 120_000
-    /// 播种上限：给致密化留名额，总数仍以 splatCap 封顶
-    static let seedCap = 100_000
+    /// 播种上限：给致密化留名额，总数仍以 splatCap 封顶。
+    /// 2026-12-17 真机反馈高斯糊：73.9 万点存档离线复现，旧上限
+    /// 10 万逼播种格放大到 5.5cm、sigma 近 3cm；提到 11 万并去掉
+    /// 放大系数里的 1.05 过冲，格落约 5.0cm、种子约 10.5 万。
+    static let seedCap = 110_000
     /// 训练关键帧至多 16 张（关键帧本身至多 32 张，按时间均匀抽；
     /// 每多一帧多一轮全高斯投影 + 一次 JPEG 解码，16 张是手机上
     /// 两轮对账都跑得动的量）
@@ -522,7 +525,7 @@ private enum GaussianSplatBuilder {
             guard let aggregated = aggregate(cell: cell) else { return (nil, "已取消") }
             seeds = aggregated
             if seeds.count <= seedCap || attempt == 7 { break }
-            cell *= max(1.25, sqrt(Float(seeds.count) / Float(seedCap)) * 1.05)
+            cell *= max(1.15, sqrt(Float(seeds.count) / Float(seedCap)))
         }
         guard !seeds.isEmpty else { return (nil, "播种后没有有效高斯") }
         var strideCapped = false
@@ -570,15 +573,18 @@ private enum GaussianSplatBuilder {
             let baseSigma: Float
             let opacity: Float
             if neighbors.isEmpty {
-                baseSigma = 0.45 * cell
-                opacity = 0.38
+                baseSigma = 0.32 * cell
+                opacity = 0.45
             } else {
                 let nearest = neighbors.prefix(6)
                 let mean = nearest.reduce(Float(0)) { $0 + $1.distance } / Float(nearest.count)
-                baseSigma = clamp(0.52 * mean, 0.30 * cell, 1.25 * cell)
+                // 糊的主因是 sigma 太大+不透明度太低，层层半透明叠糊；
+                // 离线对照（同存档）sigma 0.52->0.38 倍邻距、不透明度
+                // 抬到 0.72 起，边缘明显收紧且不破洞
+                baseSigma = clamp(0.38 * mean, 0.22 * cell, 0.90 * cell)
                 let neighborFactor = min(1, Float(neighbors.count) / 8)
                 let supportFactor = min(1, max(0, (seeds[i].meanSupport - 1) / 5))
-                opacity = 0.55 + 0.25 * neighborFactor + 0.12 * supportFactor
+                opacity = 0.72 + 0.18 * neighborFactor + 0.08 * supportFactor
             }
             var scales = SIMD3<Float>(repeating: baseSigma)
             var rotation = SIMD4<Float>(1, 0, 0, 0)
@@ -1657,8 +1663,10 @@ private final class GaussianSplatRenderer: NSObject, MTKViewDelegate {
 
     fragment float4 gaussianSplatFragment(VertexOut in [[stage_in]]) {
         float2 d = in.offset;
-        float power = -0.5f * (in.conic.x * d.x * d.x + in.conic.z * d.y * d.y)
-                    - in.conic.y * d.x * d.y;
+        // 1.5 倍锐化指数：尾巴衰减更快，少一层雾感（离线对照定版；
+        // 等效 sigma 再收约 18%，quad 展开半径不变、不破洞）
+        float power = 1.5f * (-0.5f * (in.conic.x * d.x * d.x + in.conic.z * d.y * d.y)
+                    - in.conic.y * d.x * d.y);
         if (power > 0.0f) { discard_fragment(); }
         float alpha = min(0.99f, in.color.a * exp(power));
         if (alpha < 0.004f) { discard_fragment(); }
