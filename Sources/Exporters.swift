@@ -1707,6 +1707,10 @@ struct SavedScanManifest: Codable {
     let hasWorldMap: Bool?
     /// 无地图的原因（hasWorldMap=false 时写；有地图和旧档为 nil）
     let worldMapFailureReason: String?
+    /// 保存时已发生的重定位原点跳变校正次数（MeshStore.jumpCorrections）。
+    /// nil = 此字段之前的旧档（没记，不许猜 0）；新档一律写实际次数。
+    /// 2026-12-18 办公室重扫容器里查不到校正计数，只能靠轨迹反推，故落盘。
+    let jumpCorrectionCount: Int?
 
     /// 这份档是不是本该有定位地图（旧档和新档 true）；明确降级档为假
     var expectsWorldMap: Bool { hasWorldMap ?? true }
@@ -1880,7 +1884,7 @@ enum SavedScanStore {
     /// 回读校验通过后才 moveItem 改名成正式目录（同卷改名是原子的）；
     /// 中途任何一步失败都清掉临时目录再抛错，不留半成品冒充成功。
     /// 注意：回读校验会把点云再解一遍，调用方请放后台队列，别在主线程调。
-    static func save(vertices: [SIMD3<Float>], colors: [SIMD3<UInt8>], worldMap: ARWorldMap?, mode: ScanMode, focus: SIMD3<Float>?, worldMappingStatus: String, trajectory: [TrajectorySample], thumbnailJPEG: Data?, fusionFrames: [FusionKeyframe] = [], annotations: [ScanAnnotation] = [], worldMapFailureReason: String? = nil) throws -> SavedScanSummary {
+    static func save(vertices: [SIMD3<Float>], colors: [SIMD3<UInt8>], worldMap: ARWorldMap?, mode: ScanMode, focus: SIMD3<Float>?, worldMappingStatus: String, trajectory: [TrajectorySample], thumbnailJPEG: Data?, fusionFrames: [FusionKeyframe] = [], annotations: [ScanAnnotation] = [], worldMapFailureReason: String? = nil, jumpCorrectionCount: Int? = nil) throws -> SavedScanSummary {
         guard !vertices.isEmpty else {
             throw storeError(102, "还没扫到稠密点云，先开始扫描走一圈再保存")
         }
@@ -1960,7 +1964,8 @@ enum SavedScanStore {
             hasThumbnail: thumbnail != nil,
             fusionFrameCount: preparedFusion.frames.count,
             hasWorldMap: worldMapData != nil,
-            worldMapFailureReason: worldMapData == nil ? mapFailureReason : nil)
+            worldMapFailureReason: worldMapData == nil ? mapFailureReason : nil,
+            jumpCorrectionCount: jumpCorrectionCount)
         do {
             try fm.createDirectory(at: temporary, withIntermediateDirectories: false)
             try encodePoints(vertices: vertices, colors: colors)
@@ -2487,6 +2492,9 @@ enum SavedScanStore {
         }
         guard manifest.trajectorySampleCount >= 0 else {
             throw storeError(124, "存档信息里的轨迹条数是负数，存档已损坏")
+        }
+        guard manifest.jumpCorrectionCount.map({ $0 >= 0 }) ?? true else {
+            throw storeError(124, "存档信息里的跳变校正次数是负数，存档已损坏")
         }
         return manifest
     }

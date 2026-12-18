@@ -338,7 +338,7 @@ private let panoramaFeatherMask: UIImage = {
 // 与照片逐像素比；位置和旋转全程冻结（几何只信激光雷达，分裂的
 // 子高斯也只在父高斯足印内挪）；不透明度/尺度是启发式不是梯度；
 // 遮挡对账靠关键帧实测深度、不是渲染出来的透射率；球谐只到 1 阶
-// （关键帧至多 32 张、单高斯观测更少，2 阶多半是拟合噪声）；
+// （关键帧至多 64 张、单高斯观测更少，2 阶多半是拟合噪声）；
 // 曝光/白平衡逐帧差异没有建模，残差里含这一份。没扫到的地方依然
 // 没有高斯，不编造几何。
 //
@@ -348,14 +348,20 @@ private let panoramaFeatherMask: UIImage = {
 //
 // 数据安全：只读 MeshStore 快照（fineDenseSnapshot 清理口径 +
 // fusionSnapshot），结果只存本页内存；失败/取消/过热停训/数据被
-// 清空都不动原始点云、融合帧和存档。硬上限 34 万（2026-12-17
-// 第二轮锐化，73.9 万点存档离线对照定版）：每高斯 GPU 112 字节
-// 约 38 MB、双份下标约 2.7 MB、训练观测仍封顶 80 万条约 30 MB
-// 量级且训完即放。密度涨但 sigma 同比收小，离线实测 quad 填充
-// 反而从 34.7 倍过绘制降到 17.3 倍；涨的是顶点实例数（34 万×6）
-// 和 CPU 深度排序（后台合并、只在相机动时跑），手动驱动不动不画。
-// 播种封 32 万，给致密化留 2 万名额。再往上（43 万档）离线已
-// 颗粒化破洞，不上。
+// 清空都不动原始点云、融合帧和存档。硬上限 64 万（2026-12-18
+// 办公室重扫 84.4 万点定版：播种格 5.6cm/29.9 万仍糊，离线实测
+// 本档种子数 格5.6cm=30.1万、4.5cm=45.6万、4.0cm=52.8万、
+// 3.7cm=57.7万、3.4cm=63.8万、3.0cm=70.3万；真 3.0cm 要 70 万
+// 播种/74 万上限、每种子只摊 1.20 个源点，颗粒化与排序代价都
+// 过头，不取。播种封 60 万预期落格约 3.5-4.0cm、每种子约
+// 1.4-1.6 个源点、孤立种子约 0.07%）：每高斯 GPU 112 字节
+// 约 72 MB、双份下标约 5.1 MB、训练观测仍封顶 80 万条约 30 MB
+// 量级且训完即放。密度涨但 sigma 同比收小（格 5.6->3.7cm 时
+// sigma 面积约降到 44%、个数约 1.9 倍，过绘制总量约持平）；
+// 涨的是顶点实例数（64 万×6=384 万/帧）、CPU 深度排序
+// （64 万后台合并、只在相机动时跑）和播种/PCA 构建耗时
+// （约随种子数线性，约 1.9 倍），发热/帧率待真机验。
+// 播种封 60 万，给致密化留 4 万名额。
 
 /// 一个各向异性高斯（与 shader 的 SplatIn 同布局：7 个 float4 = 112 字节）
 private struct GaussianSplat {
@@ -406,14 +412,14 @@ private struct GaussianWork {
 
 private enum GaussianSplatBuilder {
     /// 高斯硬上限（理由见文件头：内存 + 填充率 + CPU 排序）
-    static let splatCap = 340_000
+    static let splatCap = 640_000
     /// 播种上限：给致密化留名额，总数仍以 splatCap 封顶。
-    /// 2026-12-17 两轮锐化：10 万→11 万（格 5.5→5.0cm）仍糊；
-    /// 第二轮离线对照 17.8/22.7/31.3/43.1 万四档，31.3 万档
-    /// （格约 3.0cm）锐度指标约为 11 万档 3.8 倍且不破洞，
-    /// 43.1 万档颗粒化。故播种封 32 万。
-    static let seedCap = 320_000
-    /// 训练关键帧至多 16 张（关键帧本身至多 32 张，按时间均匀抽；
+    /// 2026-12-17 两轮锐化封 32 万（小场景格约 3.0cm）；2026-12-18
+    /// 办公室大场景 84.4 万源点在 32 万封顶下格被撑到 5.6cm 仍糊，
+    /// 离线种子数对照（见文件头）后封 60 万，预期格约 3.5-4.0cm。
+    /// 真 3.0cm 需 70.3 万播种，不冲（代价见文件头）。
+    static let seedCap = 600_000
+    /// 训练关键帧至多 16 张（关键帧本身至多 64 张，按时间均匀抽；
     /// 每多一帧多一轮全高斯投影 + 一次 JPEG 解码，16 张是手机上
     /// 两轮对账都跑得动的量）
     static let maxTrainingFrames = 16
@@ -684,7 +690,11 @@ private enum GaussianSplatBuilder {
         var observationCount = 0
         if trainingFrames.isEmpty {
             let before = works.count
-            works = works.filter { !($0.neighborCount == 0 && $0.meanSupport < 2) }
+            // 孤立种子（26 邻格无邻居）且支持弱：飞点嫌疑，只在高斯层隐藏。
+            // 2026-12-18 重扫离线：3.7cm 格孤立种子 412 个（0.07%），
+            // 含脱离主体的 2 点小块；大块脱离段是真路线（覆盖缺口），
+            // 连通性不在这里判，绝不整块隐藏。
+            works = works.filter { !($0.neighborCount == 0 && $0.meanSupport < 3) }
             prunedCount = before - works.count
             trainingText = recovered
                 ? "恢复档没有关键帧照片：对账优化和球谐不可用，只做椭球显示（颜色为稠密点原色）；重新扫描才有关键帧可训"
@@ -1186,7 +1196,7 @@ private enum GaussianSplatBuilder {
             let finite = w.position.x.isFinite && w.position.y.isFinite
                 && w.position.z.isFinite && w.scales.x.isFinite
             if !finite || w.opacity < 0.07
-                || (w.neighborCount == 0 && observed == 0 && w.meanSupport < 2) {
+                || (w.neighborCount == 0 && observed == 0 && w.meanSupport < 3) {
                 pruned += 1
                 continue
             }

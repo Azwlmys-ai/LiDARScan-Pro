@@ -1213,10 +1213,19 @@ final class MeshStore: ObservableObject {
                     Self.gatePose(transform: rawTransform, timestamp: 0).rotation)
                 let instantJump = dt <= 0.25
                     && (disp > 0.25 + 4 * Float(dt) || angle > 25 + 200 * Float(dt))
+                // 长间隙（跟踪受限/暂停后恢复）：2026-12-18 重扫实测
+                // 8.0s 走 4.97m、10.83s 走 7.47m 是真走动（轨迹/数据集
+                // 同步缺帧、方向沿走廊连续），阈值必须留出真走动余量，
+                // 不能把真路线折回去。故 dt<=12 时位移阈值抬到
+                // 2.5+0.8dt（8s 要 >8.9m、10.83s 要 >11.2m 才校正，
+                // 上面两段都不触发）；转角在长间隙里转身是正常动作，
+                // 只在 dt<=4 时作跳变证据。
                 let gapJump = dt > 0.25 && dt <= 4
                     && (disp > 1.2 + 0.8 * Float(dt) || angle > 50)
+                let longGapJump = dt > 4 && dt <= 12
+                    && disp > 2.5 + 0.8 * Float(dt)
                 let hugeJump = dt <= 30 && disp > 10
-                if instantJump || gapJump || hugeJump {
+                if instantJump || gapJump || longGapJump || hugeJump {
                     worldCorrection = worldCorrection * prevRaw * simd_inverse(rawTransform)
                     jumpCorrectionCount += 1
                     // 分屏平滑瞬切重置，不让 EMA 拖着横飞

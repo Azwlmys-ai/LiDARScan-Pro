@@ -179,8 +179,8 @@ struct Model3DView: UIViewRepresentable {
         let meshNormals: [SIMD3<Float>]
         let meshFaces: [UInt32]
         let meshColors: [SIMD3<UInt8>]?
-        /// 同一代数取的 RGB-D 融合关键帧（上限 32 帧，采集侧保证；
-        /// 生成器还会再防御性封顶一次）
+        /// 同一代数取的 RGB-D 融合关键帧（采集侧上限 64 帧；
+        /// 融合模型生成器再等距抽到 32 帧封顶，见 FusionModelBuilder）
         let fusionFrames: [FusionKeyframe]
     }
 
@@ -521,7 +521,7 @@ struct Model3DView: UIViewRepresentable {
             }
             scene.rootNode.addChildNode(SCNNode(geometry: geometry))
         case .fusion(let groups):
-            // 每帧一个几何+一张照片纹理（帧数上限 32，节点数有界）；
+            // 每帧一个几何+一张照片纹理（生成器封顶 32 帧，节点数有界）；
             // 数组后台已摊平，这里只包 Data、建源和材质
             for group in groups {
                 scene.rootNode.addChildNode(SCNNode(
@@ -1065,7 +1065,7 @@ enum FusionModelBuilder {
 // MARK: - AR 复用融合模型
 
 /// 给 AR 原位/已保存 AR 的薄封装：几何算法一字不复制，生成仍走
-/// FusionModelBuilder.build（32 帧封顶、18 万面片硬上限、抽稀口径
+/// FusionModelBuilder.build（生成器 32 帧封顶、18 万面片硬上限、抽稀口径
 /// 与 3D 页完全相同），分组走 textureGroups，建几何走 geometry(for:)。
 /// 这里只补 AR 需要的三件事：后台备好可缓存的结果、主线程拼成一个
 /// 节点、整组调不透明度。坐标不做任何变换——面片本来就是扫描时的
@@ -1073,7 +1073,7 @@ enum FusionModelBuilder {
 /// 的事；本封装不碰 AR 会话、重定位和场景挂接。
 enum ARFusionModel {
     /// 后台备好的一份融合模型（不可变，可由调用方整份缓存；切显示档、
-    /// 调不透明度都不用重跑生成）。纹理是已解码 CGImage，帧数上限 32，
+    /// 调不透明度都不用重跑生成）。纹理是已解码 CGImage，生成器封顶 32 帧，
     /// 缓存方要自己管生命周期，页面拆了就放掉，别全局常驻。
     struct Prepared {
         /// 每帧一组的渲染数组（主线程只包 Data 建 SceneKit 对象）
@@ -1919,10 +1919,10 @@ enum FineModelBuilder {
 // MARK: - 高清纹理图集（2026-12-15 第 1 项第一版：图表式 UV + 关键帧投影）
 //
 // 算法实话（不冒充专业贴图管线）：
-// · 输入上限先说清：融合关键帧采集侧硬上限 32 帧（MeshStore
+// · 输入上限先说清：融合关键帧采集侧硬上限 64 帧（MeshStore
 //   fusionFrameLimit）、照片长边 <=1280、JPEG 0.82（fusionJPEG 只缩小
 //   不放大）。图集再大也变不出细于这些照片的细节；7 层长扫描摊到
-//   32 帧，很多表面根本没被关键帧拍到或只在远处拍到，那些地方如实
+//   64 帧，很多表面根本没被关键帧拍到或只在远处拍到，那些地方如实
 //   退回精细模型已有的多帧混合顶点色，不编纹理。
 // · 选帧：逐面算最佳关键帧。面心投影进每帧，须在画面内、同像素实测
 //   深度与面心深度一致（容差同顶点色 max(0.08, d*0.04)、置信度>=1，

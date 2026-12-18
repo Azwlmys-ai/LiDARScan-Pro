@@ -1089,7 +1089,7 @@ struct ContentView: View {
         switch count {
         case nil: return "旧存档：没有融合数据"
         case .some(0): return "融合关键帧 0 帧"
-        case .some(let n) where n > 0 && n <= 32:
+        case .some(let n) where n > 0 && n <= 64:
             return "融合关键帧 \(n) 帧 · 激光雷达几何+照片贴图"
         case .some(let n): return "融合帧数异常（\(n)）"
         }
@@ -1229,7 +1229,8 @@ struct ContentView: View {
                         thumbnailJPEG: thumbnailJPEG,
                         fusionFrames: fusionFrames,
                         annotations: annotations,
-                        worldMapFailureReason: mapFailureReason)
+                        worldMapFailureReason: mapFailureReason,
+                        jumpCorrectionCount: store.jumpCorrections)
                     // 结果认存储层返回的 manifest：抓到了但编码失败也会在
                     // 那里降级，界面不许按自己的预期报「有地图」
                     let manifest = summary.manifest
