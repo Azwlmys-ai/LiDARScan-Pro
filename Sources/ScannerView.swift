@@ -1592,28 +1592,30 @@ struct ScannerView: UIViewRepresentable {
             // 最新帧都冻在点保存那一刻（mesh/深度已被采集闸门挡住）
             guard !SharedARSession.shared.isSavedScanSessionActive,
                   !SharedARSession.shared.isWorldMapCaptureInProgress else { return }
+            // 稠密深度先送：跳变检测/校正更新在 ingestDepth 里，轨迹和
+            // 路线引导随后用校正位姿记，三者同坐标系（2026-12-18）。
+            if SharedARSession.shared.isScanningNow {
+                meshStore.ingestDepth(frame: frame, viewportSize: previewView?.bounds.size ?? .zero)
+            }
             meshStore.setLatestFrame(frame)
             // 轨迹只记真扫描帧（扫描页开始扫描或照片比对本页实时扫描）：
             // 偏好恢复为开时，路线/AR 页开着会话也不能提前采样/定原点。
             // isScanningNow 同时挡保存取图与已保存 AR 占用。
             if SharedARSession.shared.isScanningNow {
-                trajectoryStore?.record(frame: frame)
+                trajectoryStore?.record(
+                    frame: frame,
+                    correctedTransform: meshStore.correctedCameraTransform(raw: frame.camera.transform))
             }
             if let planner = routePlanner {
-                planner.update(cameraTransform: frame.camera.transform)
+                planner.update(cameraTransform: meshStore.correctedCameraTransform(raw: frame.camera.transform))
             }
             // 扫描中约 1 秒给附近已有块补一次色（后台队列，不卡预览）
             if SharedARSession.shared.isScanningNow, frame.timestamp - lastColorPass >= 1.0 {
                 lastColorPass = frame.timestamp
                 meshStore.scheduleVisibleColorPass()
             }
-            // 稠密深度点云：扫描中每帧都送门控（位移/转角/速度/模糊判断和扫描
-            // 反馈都在 MeshStore 内部，便宜判断在前、重活后台；不再做 0.15 秒
-            // 单纯节流——走得快时 0.15 秒能挪十几厘米、转身处会漏，站着不动
-            // 又白收重复帧。跟踪受限的帧也送，反馈要能及时变。
-            if SharedARSession.shared.isScanningNow {
-                meshStore.ingestDepth(frame: frame, viewportSize: previewView?.bounds.size ?? .zero)
-            }
+            // 稠密深度点云已在上面先送（门控/反馈都在 MeshStore 内部，
+            // 便宜判断在前、重活后台；跟踪受限的帧也送，反馈要能及时变）。
             // YOLO 试识别便宜选帧（默认关；开关/可见性/节流/单飞判断
             // 全在 recognizer 内部，主线程不做推理；delegateQueue 不动）
             recognizer.consider(frame: frame, meshStore: meshStore,

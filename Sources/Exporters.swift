@@ -1606,7 +1606,7 @@ enum Exporters {
 // 字段，Codable 解成 nil（= 旧存档、无融合数据）；新档一律写实际帧数
 // （0 = 新档但没采到关键帧），旧档不升版本、不变坏档。
 //
-// fusion/ 格式（最多 32 帧，整个 fusion/ 目录 <= 64 MiB，与采集硬上限一致；
+// fusion/ 格式（最多 64 帧，整个 fusion/ 目录 <= 128 MiB，与采集硬上限一致；
 // 正常采集不会超，超了保存直接中文报错，不静默截断/丢帧）：
 //   fusion.json           {version:1, frames:[每帧元数据]}。元数据含时间戳、
 //                         照片/深度尺寸、深度图坐标系内参 fx/fy/cx/cy、
@@ -1789,10 +1789,10 @@ enum SavedScanStore {
     private static let fusionDirectoryName = "fusion"
     private static let fusionIndexFileName = "fusion.json"
     private static let fusionVersion = 1
-    /// 与采集侧一致的硬上限：最多 32 帧，整个 fusion/ 目录 <= 64 MiB。
+    /// 与采集侧一致的硬上限：最多 64 帧，整个 fusion/ 目录 <= 128 MiB。
     /// 超限保存直接报错（不静默截断/丢帧），读到超限的档按融合损坏处理。
-    private static let fusionMaxFrames = 32
-    private static let fusionMaxBytes: Int64 = 64 * 1024 * 1024
+    private static let fusionMaxFrames = 64
+    private static let fusionMaxBytes: Int64 = 128 * 1024 * 1024
     /// 深度有效范围上限（米）：sceneDepth 正常值远小于此，>100 按无效像素
     /// 规范化成 0（和 0/NaN/非有限/<=0 同口径），不让离谱像素拖垮整档。
     private static let fusionMaxDepth: Float = 100

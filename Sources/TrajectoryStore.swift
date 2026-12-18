@@ -166,7 +166,9 @@ final class TrajectoryStore: ObservableObject {
     /// 注意：SharedARSession 的 delegateQueue 是 Apple 默认的主队列（L1），本函数在主线程跑；
     /// 但导出的 snapshot() 在后台读，所以 samples / 原点 / 镜像仍一律在锁下访问（H2）。
     /// 锁只罩住采样这点轻活（算个位置、append 一个点），不卡预览。
-    func record(frame: ARFrame) {
+    /// correctedTransform：MeshStore 跳变校正后的位姿（与点云同坐标系）；
+    /// 不传则用原始位姿（旧调用方）。跳变帧须先 ingestDepth 更新校正再记。
+    func record(frame: ARFrame, correctedTransform: simd_float4x4? = nil) {
         lock.lock()
         defer { lock.unlock() }
         guard mirroredRecording, !suspendedForSavedScan, !recoveredReadOnly else { return }
@@ -175,14 +177,15 @@ final class TrajectoryStore: ObservableObject {
         if let interval = cfg.sampleInterval.seconds {
             guard now - lastSampleTime >= interval else { return }
         }
+        let effectiveTransform = correctedTransform ?? frame.camera.transform
         if pendingOriginCapture {
-            origin = frame.camera.transform
+            origin = effectiveTransform
             pendingOriginCapture = false
         }
         // 只减原点平移、保留 ARKit 世界轴（+Y 竖直向上）。之前乘 inverse(原点相机位姿)
         // 等于把轨迹转进起始相机坐标系：竖屏下相机 X 朝下、Y 朝右，高度跑到 X 轴上，
         // 轨迹整体躺倒、等高线无从谈起（2026-12-12 爬楼轨迹截图后修）。朝向同理用世界轴。
-        let relative = frame.camera.transform
+        let relative = effectiveTransform
         let position = SIMD3<Float>(relative.columns.3.x - origin.columns.3.x,
                                     relative.columns.3.y - origin.columns.3.y,
                                     relative.columns.3.z - origin.columns.3.z)

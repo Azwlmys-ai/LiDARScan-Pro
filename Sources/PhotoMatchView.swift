@@ -238,7 +238,8 @@ struct PhotoMatchView: View {
             imageData: jpeg,
             imageSize: CGSize(width: CVPixelBufferGetWidth(pixelBuffer),
                               height: CVPixelBufferGetHeight(pixelBuffer)),
-            transform: frame.camera.transform,
+            // 校正位姿：与点云同坐标系，跳变后照片着色不串位
+            transform: meshStore.correctedCameraTransform(raw: frame.camera.transform),
             intrinsics: frame.camera.intrinsics,
             timestamp: frame.timestamp,
             depth: depth
@@ -865,7 +866,7 @@ struct PhotoMatchSplitView: UIViewRepresentable {
                                                  for: container.cameraView, context: ciContext) {
                 container.cameraView.image = image
             }
-            applyCamera(transform: frame.camera.transform,
+            applyCamera(transform: meshStore.correctedCameraTransform(raw: frame.camera.transform),
                         intrinsics: frame.camera.intrinsics,
                         imageSize: CGSize(width: CVPixelBufferGetWidth(frame.capturedImage),
                                           height: CVPixelBufferGetHeight(frame.capturedImage)),

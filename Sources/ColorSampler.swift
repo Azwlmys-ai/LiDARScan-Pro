@@ -60,7 +60,8 @@ enum ColorSampler {
 
     /// P6：先把图缩小到长边 960 再渲染（着色精度够用，省内存省时间）；
     /// fx、fy、cx、cy 按同一比例缩放，width、height 用缩小后的尺寸。
-    static func makeSource(from frame: ARFrame) -> ColorSource? {
+    static func makeSource(from frame: ARFrame,
+                           cameraTransform: simd_float4x4? = nil) -> ColorSource? {
         let pixelBuffer = frame.capturedImage
         let fullWidth = CVPixelBufferGetWidth(pixelBuffer)
         let fullHeight = CVPixelBufferGetHeight(pixelBuffer)
@@ -77,7 +78,9 @@ enum ColorSampler {
             bgra: bgra,
             width: width,
             height: height,
-            viewMatrix: simd_inverse(frame.camera.transform),
+            // cameraTransform 是校正后位姿（重定位跳变修正，见 MeshStore）；
+            // 顶点都在校正坐标系，投影必须用校正位姿，否则跳变后串色
+            viewMatrix: simd_inverse(cameraTransform ?? frame.camera.transform),
             intrinsics: intrinsics
         )
     }

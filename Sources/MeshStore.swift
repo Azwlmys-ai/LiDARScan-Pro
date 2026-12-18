@@ -166,7 +166,7 @@ final class MeshStore: ObservableObject {
     @Published var datasetStatus = "数据集未记录"
     /// RGB-D 融合关键帧（扫描时自动采集，不依赖数据集开关，见融合一节）
     @Published var fusionFrameCount = 0
-    @Published var fusionStatus = "融合关键帧：0/32 帧，待扫描"
+    @Published var fusionStatus = "融合关键帧：0/64 帧，待扫描"
     /// 崩溃恢复的只读态（2026-12-14 自动保存）：点云是上一次进程的
     /// AR 世界坐标，没有定位地图、新会话原点也对不上，所以只能看 3D /
     /// 导出点云和轨迹，绝不能接着扫（新点会和旧点混在两个坐标系里）。
@@ -202,7 +202,12 @@ final class MeshStore: ObservableObject {
     /// H1：最新帧只有一个槽位，全部读写加锁；后台任务不逐个捕获 ARFrame，
     /// 避免串行队列积压时拖住一串相机缓冲区。
     private var latestFrameStorage: ARFrame?
-    func setLatestFrame(_ frame: ARFrame) { lock.lock(); latestFrameStorage = frame; lock.unlock() }
+    func setLatestFrame(_ frame: ARFrame) {
+        lock.lock()
+        latestFrameStorage = frame
+        latestCorrectedTransform = worldCorrection * frame.camera.transform
+        lock.unlock()
+    }
     func latestFrame() -> ARFrame? { lock.lock(); defer { lock.unlock() }; return latestFrameStorage }
     /// 当前扫描的文字标注（原 AR 世界坐标；界面在 AR 对照里加/改/删，
     /// 保存扫描时随档写 annotations.json）。全部读写加锁；reset() 一并
@@ -257,7 +262,7 @@ final class MeshStore: ObservableObject {
     }
     private func meshDiagnosticsLocked() -> String {
         let archivedVertices = archivedIDs.reduce(0) { $0 + (chunks[$1]?.vertices.count ?? 0) }
-        return "网格块：活跃 \(chunks.count - archivedIDs.count) · 归档 \(archivedIDs.count) · 归档顶点 \(archivedVertices) · 重定位 \(relocalizingEvents)"
+        return "网格块：活跃 \(chunks.count - archivedIDs.count) · 归档 \(archivedIDs.count) · 归档顶点 \(archivedVertices) · 重定位 \(relocalizingEvents) · 跳变校正 \(jumpCorrectionCount)"
     }
 
     /// A3 修法：按位置缓存的颜色（1cm 量化）。只用最后一帧着色时，
@@ -332,7 +337,12 @@ final class MeshStore: ObservableObject {
     var scanFocusPoint: SIMD3<Float>? { lock.lock(); defer { lock.unlock() }; return focusPoint }
     private var denseBusy = false         // 上一帧还没处理完就丢新帧，不排队积压
     private let denseQueue = DispatchQueue(label: "com.lidarscan.dense-depth", qos: .userInitiated)
-    static let denseCap = 900_000
+    /// 2026-12-18 办公室真数据：90 万 cap + 体素翻倍把大场景降到 8cm，
+    /// 高斯源头就粗。cap 提至 160 万、降级步长改 1.5 倍（1→1.5→2.25→
+    /// 3.375→5.06cm），同面积扫描终局约 3.4cm 而非 8cm。内存账：
+    /// 160 万点字典约 130MB、降级重建瞬时约翻倍，16 Pro 可承受；
+    /// 显示/导出仍有各自抽稀 cap，不跟着涨。
+    static let denseCap = 1_600_000
     static let denseDisplayCap = 400_000
 
     // MARK: - 关键帧门控 / 扫描反馈（2026-12-12）
@@ -428,6 +438,33 @@ final class MeshStore: ObservableObject {
     private var demoSmoothCamera: SIMD3<Float>?
     private var demoSmoothForward = SIMD2<Float>(0, 0)
     private var demoSmoothTime: TimeInterval = 0
+    // MARK: - 重定位原点跳变校正（2026-12-18 办公室真数据）
+    //
+    // 办公室轨迹 0.5s 内跳 17.8/19.1/16.1m 多次：ARKit 重定位改写世界
+    // 原点，已累积点云留在旧坐标、新数据进新坐标，整份扫描切成错位子图。
+    // 修法：检测到物理上不可能的位姿跳变时，假设跳变瞬间相机没动，算
+    // 校正变换 W' = W * prevRaw * inverse(newRaw)，之后所有新数据
+    // （稠密点/网格/轨迹/融合/数据集/引导/分屏）都乘 W 映射回原坐标系，
+    // 已累积数据一字不动。阈值按物理速度留足余量：正常走路 0.5m/s、
+    // 快走 1.2m/s、转身 45°/s，跳变是数米/数十度量级，不会误触发；
+    // 跟踪受限间隙里用户可能真走动，间隙越长阈值放得越宽，超 10m
+    // 的跳变不论间隙都校正（盲走 10m 还在扫不现实）。
+    private var worldCorrection = matrix_identity_float4x4
+    private var lastRawNormalTransform: simd_float4x4?
+    private var lastRawNormalTime: TimeInterval = 0
+    private var jumpCorrectionCount = 0
+    /// 最新帧的校正位姿（setLatestFrame 时快照，取色投影用）
+    private var latestCorrectedTransform: simd_float4x4?
+
+    /// 原始相机位姿 -> 校正坐标系位姿（轨迹/路线引导在 ScannerView 用，
+    /// 须在 ingestDepth 之后调，跳变帧的校正才已更新）
+    func correctedCameraTransform(raw: simd_float4x4) -> simd_float4x4 {
+        lock.lock(); defer { lock.unlock() }
+        return worldCorrection * raw
+    }
+    var jumpCorrections: Int {
+        lock.lock(); defer { lock.unlock() }; return jumpCorrectionCount
+    }
     private var lastDemoPoseTime: TimeInterval = 0
     private let guidanceQueue = DispatchQueue(label: "com.lidarscan.scan-guidance", qos: .userInitiated)
     private let blueQueue = DispatchQueue(label: "com.lidarscan.blue-grid", qos: .userInitiated)
@@ -614,11 +651,13 @@ final class MeshStore: ObservableObject {
     /// 每帧便宜入口（ingestDepth 调）：记位姿/轨迹，到点才派后台。
     /// 显示闸门是 HUD（扫描页自己在扫且可见）；轨迹和格表照常累积，
     /// 照片比对期间扫到的数据回扫描页也算数，但比对页底下不算不画。
-    private func noteScanGuidance(frame: ARFrame, trackingNormal: Bool,
+    private func noteScanGuidance(frame: ARFrame, correctedTransform: simd_float4x4,
+                                  trackingNormal: Bool,
                                   linear: Float, angular: Float,
                                   config: GateConfig, viewportSize: CGSize) {
         let now = frame.timestamp
-        let t = frame.camera.transform
+        // 引导/分屏全程用校正位姿，与稠密点同一坐标系（跳变帧已校正）
+        let t = correctedTransform
         let camera = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
         let forward = SIMD2<Float>(-t.columns.2.x, -t.columns.2.z)
         var work: GuidanceWork?
@@ -626,6 +665,7 @@ final class MeshStore: ObservableObject {
         var demoPoseGeneration = 0
         var blueMode: ScanMode?
         var blueGeneration = 0
+        var blueTransform = matrix_identity_float4x4
         lock.lock()
         if recoveredReadOnlyStorage { lock.unlock(); return }
         if trackingNormal, camera.x.isFinite, camera.y.isFinite, camera.z.isFinite {
@@ -640,6 +680,14 @@ final class MeshStore: ObservableObject {
             // EMA 时间常数 0.18s，10Hz 发布；朝下扫水平分量太短时
             // 保持旧朝向不乱转。位姿与 2Hz 点云快照解耦。
             if guidanceDemoEnabled, hudEnabledStorage {
+                // 跳变瞬切（2026-12-18）：平滑相机离真位姿超 1.5m 说明刚
+                // 发生原点跳变/长间隙，EMA 拖着横飞几秒比瞬切难看得多，
+                // 直接重置到当前位姿。正常走动滞后约 0.1m，够不着阈值。
+                if let prevCam = demoSmoothCamera,
+                   simd_distance(prevCam, camera) > 1.5 {
+                    demoSmoothCamera = nil
+                    demoSmoothTime = 0
+                }
                 if let prevCam = demoSmoothCamera, demoSmoothTime > 0 {
                     let dt = min(0.5, max(0.001, now - demoSmoothTime))
                     let alpha = Float(1 - exp(-dt / 0.18))
@@ -700,6 +748,7 @@ final class MeshStore: ObservableObject {
             lastBlueTime = now
             blueMode = mode
             blueGeneration = dataGeneration
+            blueTransform = correctedTransform
         }
         lock.unlock()
         if let demoPoseToPublish {
@@ -723,9 +772,11 @@ final class MeshStore: ObservableObject {
         }
         if let blueMode {
             let displayTransform = frame.displayTransform(for: .portrait, viewportSize: viewportSize)
+            let capturedBlueTransform = blueTransform
             blueQueue.async { [weak self] in
                 guard let self else { return }
-                self.computeBlueGrid(frame: frame, mode: blueMode, generation: blueGeneration,
+                self.computeBlueGrid(frame: frame, correctedTransform: capturedBlueTransform,
+                                     mode: blueMode, generation: blueGeneration,
                                      viewportSize: viewportSize, displayTransform: displayTransform)
                 self.lock.lock(); self.blueBusy = false; self.lock.unlock()
             }
@@ -822,7 +873,8 @@ final class MeshStore: ObservableObject {
     /// 可收 = 中高置信且在本模式量程；至少 5/9 可收、格内深度差
     /// <=0.6m（边缘保守）、粗格已覆盖 <30% 才蓝。低置信/玻璃/黑物/
     /// 超距样点根本不算可收，不会满屏假蓝。无置信度图整轮不报。
-    private func computeBlueGrid(frame: ARFrame, mode: ScanMode, generation: Int,
+    private func computeBlueGrid(frame: ARFrame, correctedTransform: simd_float4x4,
+                                 mode: ScanMode, generation: Int,
                                  viewportSize: CGSize, displayTransform: CGAffineTransform) {
         guard let depthData = frame.sceneDepth, let depth = Self.copyDepth(depthData),
               let confidences = depth.confidences else { return }
@@ -836,7 +888,7 @@ final class MeshStore: ObservableObject {
         let cx = intr.columns.2.x * Float(dw) / imageW
         let cy = intr.columns.2.y * Float(dh) / imageH
         guard fx > 0, fy > 0 else { return }
-        let transform = frame.camera.transform
+        let transform = correctedTransform
         let maxDepth: Float = mode == .object ? 3.0 : 5.0
         let coarse = Self.coarseCellSize(for: mode)
         var candidates: [(rect: CGRect, keys: [SIMD3<Int32>])] = []
@@ -1140,13 +1192,44 @@ final class MeshStore: ObservableObject {
     /// 再走关键帧门控；只有候选帧才可能算深度统计/模糊梯度，重活在 denseQueue。
     func ingestDepth(frame: ARFrame, viewportSize: CGSize = .zero) {
         let now = frame.timestamp
-        let pose = Self.gatePose(from: frame)
+        let rawTransform = frame.camera.transform
         let trackingNormal = frame.camera.trackingState == .normal
 
         lock.lock()
         // 恢复只读态：新会话的点绝不能混进旧坐标系，整帧不收
         // （界面本就禁用开始扫描/照片比对，这里是存储层硬挡）
         if recoveredReadOnlyStorage { lock.unlock(); return }
+        // 重定位原点跳变检测（见 worldCorrection 注释）：只跟上一个
+        // 跟踪正常的原始位姿比。校正后本帧校正位姿与上一帧重合，
+        // 速度估计/门控/分屏都不会被跳变带偏。
+        if trackingNormal {
+            if let prevRaw = lastRawNormalTransform {
+                let dt = now - lastRawNormalTime
+                let prevPos = SIMD3<Float>(prevRaw.columns.3.x, prevRaw.columns.3.y, prevRaw.columns.3.z)
+                let rawPos = SIMD3<Float>(rawTransform.columns.3.x, rawTransform.columns.3.y, rawTransform.columns.3.z)
+                let disp = simd_distance(prevPos, rawPos)
+                let angle = Self.angleDegrees(
+                    Self.gatePose(transform: prevRaw, timestamp: 0).rotation,
+                    Self.gatePose(transform: rawTransform, timestamp: 0).rotation)
+                let instantJump = dt <= 0.25
+                    && (disp > 0.25 + 4 * Float(dt) || angle > 25 + 200 * Float(dt))
+                let gapJump = dt > 0.25 && dt <= 4
+                    && (disp > 1.2 + 0.8 * Float(dt) || angle > 50)
+                let hugeJump = dt <= 30 && disp > 10
+                if instantJump || gapJump || hugeJump {
+                    worldCorrection = worldCorrection * prevRaw * simd_inverse(rawTransform)
+                    jumpCorrectionCount += 1
+                    // 分屏平滑瞬切重置，不让 EMA 拖着横飞
+                    demoSmoothCamera = nil
+                    demoSmoothTime = 0
+                    smoothedLinear = 0; smoothedAngular = 0; motionEstimateValid = false
+                }
+            }
+            lastRawNormalTransform = rawTransform
+            lastRawNormalTime = now
+        }
+        let correctedTransform = worldCorrection * rawTransform
+        let pose = Self.gatePose(transform: correctedTransform, timestamp: now)
         // 线/角速度：相邻帧位姿差，指数平滑（权重 0.35）防单帧抖动。
         // 跟踪不正常时位姿不可信，清掉估计，免得恢复那一下的位姿跳变被判太快。
         if trackingNormal, let prev = previousGatePose {
@@ -1211,7 +1294,8 @@ final class MeshStore: ObservableObject {
         let result = Self.feedback(trackingNormal: trackingNormal, linear: linear,
                                    angular: angular, config: config, stats: stats)
         publishScanFeedback(kind: result.kind, text: result.text, now: now)
-        noteScanGuidance(frame: frame, trackingNormal: trackingNormal, linear: linear,
+        noteScanGuidance(frame: frame, correctedTransform: correctedTransform,
+                         trackingNormal: trackingNormal, linear: linear,
                          angular: angular, config: config, viewportSize: viewportSize)
         guard frame.sceneDepth != nil else { return }
 
@@ -1262,7 +1346,8 @@ final class MeshStore: ObservableObject {
         let epoch = SharedARSession.shared.currentEpoch
         denseQueue.async { [weak self] in
             guard let self else { return }
-            self.processDepth(frame: frame, generation: generation, sessionEpoch: epoch)
+            self.processDepth(frame: frame, correctedTransform: correctedTransform,
+                              generation: generation, sessionEpoch: epoch)
             self.lock.lock(); self.denseBusy = false; self.lock.unlock()
         }
     }
@@ -1376,7 +1461,8 @@ final class MeshStore: ObservableObject {
         return result
     }
 
-    private func processDepth(frame: ARFrame, generation: Int, sessionEpoch: Int) {
+    private func processDepth(frame: ARFrame, correctedTransform: simd_float4x4,
+                              generation: Int, sessionEpoch: Int) {
         guard let depthData = frame.sceneDepth else { return }
         lock.lock()
         guard generation == dataGeneration, sessionEpoch == SharedARSession.shared.currentEpoch else { lock.unlock(); return }
@@ -1411,7 +1497,8 @@ final class MeshStore: ObservableObject {
         let cx = intr.columns.2.x * Float(dw) / imageW
         let cy = intr.columns.2.y * Float(dh) / imageH
         guard fx > 0, fy > 0 else { failWithBackoff(); return }
-        let transform = frame.camera.transform
+        // 校正位姿：稠密点/融合/数据集全进校正坐标系（跳变修正）
+        let transform = correctedTransform
 
         // 本帧同体素先聚合平均：一帧对一个体素只算一次支持，
         // 不然近处一个体素落几十个像素，支持数一帧就虚高、飞点也洗白了。
@@ -1547,7 +1634,7 @@ final class MeshStore: ObservableObject {
         }
         if densePoints.count >= Self.denseCap { coarsenDenseLocked() }
         // 真正合并成功才记已接受关键帧（门控的位移/转角/兜底都跟它比）
-        lastAcceptedPose = Self.gatePose(from: frame)
+        lastAcceptedPose = Self.gatePose(transform: correctedTransform, timestamp: frame.timestamp)
         gateAccepted += 1
         gateLastReason = "已收"
         denseRevisionStorage += 1
@@ -1575,24 +1662,27 @@ final class MeshStore: ObservableObject {
         // 融合关键帧：只从已过门控且刚实际合并成功的这一帧里再抽稀，
         // 跟踪不稳/模糊/太快帧根本走不到这里；同步编码仍在本后台队列内
         // （忙标志未清，ARFrame 不排队积压），失败只跳过融合、不影响点云。
-        collectFusionKeyframe(frame: frame, depth: depth, mode: mode,
+        collectFusionKeyframe(frame: frame, correctedTransform: correctedTransform,
+                              depth: depth, mode: mode,
                               fx: fx, fy: fy, cx: cx, cy: cy,
                               generation: generation, sessionEpoch: sessionEpoch)
         // 数据集只记被接受且实际处理完的这一帧；写盘在串行队列同步完成
         // （仍在本后台队列内，忙标志未清，不积压帧、不拖住一串相机缓冲区）
         if shouldRecord {
-            recordDatasetFrame(frame: frame, depth: depth, mode: mode,
+            recordDatasetFrame(frame: frame, correctedTransform: correctedTransform,
+                               depth: depth, mode: mode,
                                datasetEpoch: datasetEpochAtMerge, generation: generation)
         }
     }
 
-    /// 到上限：体素翻倍、已有点按新格子重采样（持锁调用）。
-    /// 表面点翻倍体素约剩 1/4，90 万降到 20 多万，还能继续扫很久。
+    /// 到上限：体素放大 1.5 倍、已有点按新格子重采样（持锁调用）。
+    /// 表面点放大 1.5 倍约剩 4/9，160 万降到约 71 万，还能继续扫；
+    /// 步长比翻倍细，大场景终局体素约 3.4cm 而非 8cm（2026-12-18）。
     /// 同格冲突保留支持数高的那个（同支持留矛盾少的），出生时间取最早、
     /// 支持取最大（不相加，免得同几帧的支持被重复算）；键表整表重建、游标归零。
     private func coarsenDenseLocked() {
-        guard denseVoxel < 0.08 else { denseFull = true; return }
-        denseVoxel *= 2
+        guard denseVoxel < 0.05 else { denseFull = true; return }
+        denseVoxel *= 1.5
         var rebuilt: [SIMD3<Int32>: DensePoint] = [:]
         rebuilt.reserveCapacity(densePoints.count / 3)
         for point in densePoints.values {
@@ -1858,12 +1948,15 @@ final class MeshStore: ObservableObject {
     // （调用点在 processDepth 合并成功之后），跟踪不稳/模糊/太快帧进不来。
     // 无置信度图不收、不伪造。首帧必收；之后距上一融合帧物件 >=0.15m 或
     // >=12°、房间 >=0.35m 或 >=18° 才收（比门控疏得多，照片面片不需要
-    // 门控那种密度）。硬上限 32 帧且 JPEG+深度+置信度估算 <=64MB；
+    // 门控那种密度）。硬上限 64 帧且 JPEG+深度+置信度估算 <=128MB；
     // 长扫描到上限后不停在前半段：新帧符合间距照收，再删最冗余的中间帧
     // （保留首帧和最新帧），覆盖摊到全程。原始点云不在这里动一根汗毛，
     // 旧楼层绝不删。单帧异常大（>8MB，正常一帧约几百 KB）直接拒收。
-    static let fusionFrameLimit = 32
-    static let fusionByteLimit = 64 * 1024 * 1024
+    /// 2026-12-18 办公室漏记：32 帧抽稀后大场景覆盖过疏、300 帧数据集
+    /// 先到限后段整段没记。融合提至 64 帧/128MB（内存约 35MB、存档
+    /// 同步放大，Exporters 上限同改）；数据集提至 1200 帧/2GB。
+    static let fusionFrameLimit = 64
+    static let fusionByteLimit = 128 * 1024 * 1024
     /// 存档时整个 fusion/ 目录（含 fusion.json）也必须 <= 64 MiB，所以采集
     /// 的照片+深度+置信度载荷要先给索引留位：32 帧元数据（每帧 16 个位姿
     /// 数+内参+尺寸，紧凑 JSON）实测上界远小于 256 KiB，留满它，载荷贴着
@@ -1875,7 +1968,7 @@ final class MeshStore: ObservableObject {
     private var fusionFrames: [FusionKeyframe] = []
     private var fusionBytes = 0
     private var fusionThinnedCount = 0
-    private var fusionStatusStorage = "融合关键帧：0/32 帧，待扫描"
+    private var fusionStatusStorage = "融合关键帧：0/64 帧，待扫描"
     /// 跳过原因每轮扫描只在状态里说一次，不刷屏（清空重扫时复位）
     private var fusionConfidenceSkipNoted = false
     private var fusionFailureNoted = false
@@ -1918,7 +2011,7 @@ final class MeshStore: ObservableObject {
 
     private func fusionStatusLocked() -> String {
         let megabytes = Double(fusionBytes) / (1024 * 1024)
-        let size = String(format: "约 %.1f/64MB", megabytes)
+        let size = String(format: "约 %.1f/128MB", megabytes)
         if fusionThinnedCount > 0 {
             return "融合关键帧：已抽稀 \(fusionFrames.count)/\(Self.fusionFrameLimit) 帧 · \(size)（删最冗余中间帧 \(fusionThinnedCount) 帧，保留首帧与全程覆盖）"
         }
@@ -1972,7 +2065,8 @@ final class MeshStore: ObservableObject {
     /// 先锁内核代数/epoch/间距，够格才编码（不够格的帧不白付 JPEG 的钱）；
     /// 编码在锁外；入列时再锁内复核代数/epoch/间距，清空重扫或换 session
     /// 之后旧帧一律丢弃。任何失败都只跳过这一帧融合，点云已经合并完、不受影响。
-    private func collectFusionKeyframe(frame: ARFrame, depth: DepthCopy, mode: ScanMode,
+    private func collectFusionKeyframe(frame: ARFrame, correctedTransform: simd_float4x4,
+                                       depth: DepthCopy, mode: ScanMode,
                                        fx: Float, fy: Float, cx: Float, cy: Float,
                                        generation: Int, sessionEpoch: Int) {
         guard let confidences = depth.confidences else {
@@ -1990,7 +2084,7 @@ final class MeshStore: ObservableObject {
         }
         guard depth.values.count == depth.width * depth.height,
               confidences.count == depth.values.count else { return }
-        let pose = Self.gatePose(from: frame)
+        let pose = Self.gatePose(transform: correctedTransform, timestamp: frame.timestamp)
         lock.lock()
         guard generation == dataGeneration,
               sessionEpoch == SharedARSession.shared.currentEpoch,
@@ -2025,7 +2119,7 @@ final class MeshStore: ObservableObject {
             depths: depth.values,
             confidences: confidences,
             fx: fx, fy: fy, cx: cx, cy: cy,
-            transform: frame.camera.transform,
+            transform: correctedTransform,
             mode: mode)
         lock.lock()
         guard generation == dataGeneration,
@@ -2072,7 +2166,7 @@ final class MeshStore: ObservableObject {
     // 只记被门控接受且实际合并完的关键帧：RGB JPEG（传感器原图方向、
     // 原尺寸，内参就是这个尺寸下的）、深度 Float32 小端紧凑行数据、
     // 置信度 UInt8、manifest.json。无置信度图的帧跳过并在状态里明说，
-    // 不伪造全 1。限额 300 帧或 512MB（JPEG+深度+置信度），到限自动停。
+    // 不伪造全 1。限额 1200 帧或 2GB（JPEG+深度+置信度），到限自动停。
     // 所有文件操作都在 datasetQueue 串行做：写帧、清空删除按入队顺序，
     // 导出前 sync 一下就到了安全点。目录固定为 Documents/LiDARScanDataset-current，
     // reset() 删除它；记录开关还开着时，后续新扫描重新从第 1 帧记。
@@ -2088,8 +2182,8 @@ final class MeshStore: ObservableObject {
     private var datasetStatusStorage = "数据集未记录"
     /// 数据集代数：reset 时 +1，在途的旧帧凭旧代数写不进来
     private var datasetEpoch = 0
-    private static let datasetFrameLimit = 300
-    private static let datasetByteLimit = 512 * 1024 * 1024
+    private static let datasetFrameLimit = 1200
+    private static let datasetByteLimit = 2048 * 1024 * 1024
     private static let datasetCIContext = CIContext()
 
     private struct DatasetFrameRecord: Encodable {
@@ -2148,7 +2242,7 @@ final class MeshStore: ObservableObject {
         if enabled {
             if datasetFrames.count >= Self.datasetFrameLimit || datasetBytes >= Self.datasetByteLimit {
                 datasetRecordingStorage = false
-                datasetStatusStorage = "数据集已到限额（300 帧或 512MB），请先导出，清空重扫后才能再记"
+                datasetStatusStorage = "数据集已到限额（1200 帧或 2GB），请先导出，清空重扫后才能再记"
             } else {
                 datasetRecordingStorage = true
                 datasetStatusStorage = datasetFrames.isEmpty
@@ -2187,7 +2281,8 @@ final class MeshStore: ObservableObject {
 
     /// 写一帧数据集（在 denseQueue 上调：先编码 JPEG，再到 datasetQueue 串行落盘）。
     /// 失败不静默：状态里写明原因并停记，免得每帧都失败一遍还以为在记。
-    private func recordDatasetFrame(frame: ARFrame, depth: DepthCopy, mode: ScanMode,
+    private func recordDatasetFrame(frame: ARFrame, correctedTransform: simd_float4x4,
+                                    depth: DepthCopy, mode: ScanMode,
                                     datasetEpoch epoch: Int, generation: Int) {
         guard let confidences = depth.confidences else {
             lock.lock()
@@ -2217,7 +2312,7 @@ final class MeshStore: ObservableObject {
         let depthData = depth.values.withUnsafeBytes { Data($0) }
         let confidenceData = Data(confidences)
         let intrinsics = frame.camera.intrinsics
-        let transform = frame.camera.transform
+        let transform = correctedTransform
         let timestamp = frame.timestamp
         datasetQueue.sync { [weak self] in
             guard let self else { return }
@@ -2244,7 +2339,7 @@ final class MeshStore: ObservableObject {
         if datasetFrames.count >= Self.datasetFrameLimit
             || datasetBytes + payloadBytes > Self.datasetByteLimit {
             datasetRecordingStorage = false
-            datasetStatusStorage = "数据集已到限额（300 帧或 512MB），已自动停止：\(datasetFrames.count) 帧，可导出"
+            datasetStatusStorage = "数据集已到限额（1200 帧或 2GB），已自动停止：\(datasetFrames.count) 帧，可导出"
             lock.unlock()
             publishDatasetState()
             return
@@ -2309,7 +2404,7 @@ final class MeshStore: ObservableObject {
         datasetBytes += payloadBytes
         if datasetFrames.count >= Self.datasetFrameLimit || datasetBytes >= Self.datasetByteLimit {
             datasetRecordingStorage = false
-            datasetStatusStorage = "数据集已到限额（300 帧或 512MB），已自动停止：\(datasetFrames.count) 帧，可导出"
+            datasetStatusStorage = "数据集已到限额（1200 帧或 2GB），已自动停止：\(datasetFrames.count) 帧，可导出"
         } else if datasetRecordingStorage {
             datasetStatusStorage = "数据集记录中：\(datasetFrames.count) 帧"
         }
@@ -2349,6 +2444,7 @@ final class MeshStore: ObservableObject {
         let cache = colorCache
         let coarse = coarseColorCache
         let frame = latestFrameStorage
+        let corrected = latestCorrectedTransform
         var source = colorSource
         let sourceTimestamp = colorSourceTimestamp
         lock.unlock()
@@ -2365,7 +2461,7 @@ final class MeshStore: ObservableObject {
         }
         if !missing.isEmpty, let frame {
             if source == nil || sourceTimestamp != frame.timestamp {
-                source = ColorSampler.makeSource(from: frame)
+                source = ColorSampler.makeSource(from: frame, cameraTransform: corrected)
                 if let source {
                     lock.lock()
                     if generation == dataGeneration {
@@ -2411,7 +2507,9 @@ final class MeshStore: ObservableObject {
         let cache = colorCache
         lock.unlock()
         if source == nil || frame.timestamp - sourceTimestamp >= 0.5 {
-            if let fresh = ColorSampler.makeSource(from: frame) {
+            lock.lock(); let correctedForColor = latestCorrectedTransform; lock.unlock()
+            if let fresh = ColorSampler.makeSource(from: frame,
+                                                   cameraTransform: correctedForColor) {
                 source = fresh
                 lock.lock()
                 if generation == dataGeneration {
@@ -2462,9 +2560,10 @@ final class MeshStore: ObservableObject {
     }
 
     private func accumulateVisibleColors(frame: ARFrame, generation: Int) {
-        let cam = SIMD3<Float>(frame.camera.transform.columns.3.x,
-                               frame.camera.transform.columns.3.y,
-                               frame.camera.transform.columns.3.z)
+        let correctedCam = correctedCameraTransform(raw: frame.camera.transform)
+        let cam = SIMD3<Float>(correctedCam.columns.3.x,
+                               correctedCam.columns.3.y,
+                               correctedCam.columns.3.z)
         lock.lock()
         let snapshot = Array(chunks.values)
         lock.unlock()
@@ -2487,6 +2586,12 @@ final class MeshStore: ObservableObject {
         // 恢复只读态不收新网格（锁内落位前还会再核一次，见下）
         guard !recoveredReadOnly,
               generation == currentGeneration, sessionEpoch == SharedARSession.shared.currentEpoch else { return }
+        // 网格顶点进校正坐标系：anchor 原始位姿先乘当前校正变换。
+        // 跳变前已归档的旧块不被 ARKit 更新、留在原坐标，正好对齐；
+        // 跳变后 ARKit 更新的块原始位姿在新坐标，乘校正映射回来。
+        lock.lock()
+        let anchorTransform = worldCorrection * anchor.transform
+        lock.unlock()
         let geometry = anchor.geometry
         let vertexSource = geometry.vertices
         let base = vertexSource.buffer.contents()
@@ -2498,7 +2603,7 @@ final class MeshStore: ObservableObject {
             // SIMD3<Float>（16 字节、要求 16 字节对齐）读，按 (Float, Float, Float) 元组读
             let t = p.assumingMemoryBound(to: (Float, Float, Float).self).pointee
             let local = SIMD3<Float>(t.0, t.1, t.2)
-            let world = anchor.transform * SIMD4<Float>(local, 1.0)
+            let world = anchorTransform * SIMD4<Float>(local, 1.0)
             vertices.append(SIMD3<Float>(world.x, world.y, world.z))
         }
         // 法线：局部空间的方向，w=0 只转不移（平移不影响方向）
@@ -2512,7 +2617,7 @@ final class MeshStore: ObservableObject {
                 // B4：法线 buffer 同样是 .float3（12 字节），按元组读（见顶点）
                 let t = p.assumingMemoryBound(to: (Float, Float, Float).self).pointee
                 let local = SIMD3<Float>(t.0, t.1, t.2)
-                let world = anchor.transform * SIMD4<Float>(local, 0.0)
+                let world = anchorTransform * SIMD4<Float>(local, 0.0)
                 normals.append(SIMD3<Float>(world.x, world.y, world.z))
             }
         } else {
@@ -2614,6 +2719,11 @@ final class MeshStore: ObservableObject {
         // 门控/反馈全部复位：旧坐标系的位姿、速度、计数对新扫描都没有意义
         previousGatePose = nil
         lastAcceptedPose = nil
+        worldCorrection = matrix_identity_float4x4
+        lastRawNormalTransform = nil
+        lastRawNormalTime = 0
+        jumpCorrectionCount = 0
+        latestCorrectedTransform = nil
         smoothedLinear = 0
         smoothedAngular = 0
         motionEstimateValid = false
@@ -2655,7 +2765,7 @@ final class MeshStore: ObservableObject {
         fusionThinnedCount = 0
         fusionConfidenceSkipNoted = false
         fusionFailureNoted = false
-        fusionStatusStorage = "融合关键帧：0/32 帧，待扫描"
+        fusionStatusStorage = "融合关键帧：0/64 帧，待扫描"
         let text = meshDiagnosticsLocked()
         let gateText = gateDiagnosticsLocked()
         let resetGenerationValue = dataGeneration

@@ -299,7 +299,8 @@ struct Model3DView: UIViewRepresentable {
         let scanMode = meshStore.scanMode
         let focusPoint = meshStore.scanFocusPoint
         var cameraPosition: SIMD3<Float>?
-        if let t = meshStore.latestFrame()?.camera.transform {
+        if let raw = meshStore.latestFrame()?.camera.transform {
+            let t = meshStore.correctedCameraTransform(raw: raw)
             cameraPosition = SIMD3<Float>(t.columns.3.x, t.columns.3.y, t.columns.3.z)
         }
         let statusCallback = c.onDrawn
@@ -2725,7 +2726,7 @@ struct FineModelView: View {
                         }
                         .buttonStyle(.bordered)
                     }
-                    Text("纹理来自最多 32 帧长边 1280 的关键帧照片，细于照片的细节没有；没拍到或被挡住处退顶点色，图表交界可能有曝光色差。")
+                    Text("纹理来自最多 64 帧长边 1280 的关键帧照片，细于照片的细节没有；没拍到或被挡住处退顶点色，图表交界可能有曝光色差。")
                         .font(.caption2).foregroundColor(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
