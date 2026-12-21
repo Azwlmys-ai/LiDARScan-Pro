@@ -1,5 +1,7 @@
 # 在 Mac 上建工程、编译、装机（给谬思思的操作清单）
 
+> 注意：YOLO26n-seg 模型文件（`YOLO26nSeg.mlpackage`）未随本仓库提供。编译前需自行从 Ultralytics 官方渠道下载该模型并放入工程，否则会因缺模型编译报错。YOLO 相关代码遵循 AGPL-3.0，本项目整体以 AGPL-3.0 发布（见 LICENSE）。
+
 ## 前置（哥配合的三件事，见 SPEC-v1.md）
 
 1. Mac 唤醒，查 Xcode 装没装：`xcode-select -p`，没装去 App Store 下
@@ -32,7 +34,7 @@
 - 2026-12-10 17:01 模拟器编译通过（Build Succeeded，目标 iPhone 18 Pro）：修了 3 处——Exporters.swift 里 MTLBuffer 不能直接给 MDLMesh，改走 MetalKit 的 MTKMeshBufferAllocator；TrajectoryStore.swift 里 SIMD4 没有 .xyz，改逐个取 x/y/z；RoutePlanner.swift 的 Coordinator 补 ARSessionDelegate 显式声明。至此 9 个文件全部编过，待核项里 ARMeshGeometry.classification、MDLMesh 签名、simd_quatf(float3x3)、raycastQuery 四项已验证通过。
 - 模拟器跑起来了（Running LiDARScan on iPhone 18 Pro），主界面正常渲染：扫一扫、已扫点数/三角面/轨迹点、扫房间/扫物件、导出带颜色、记录轨迹、开始扫描、导出 PLY/XYZ/OBJ、底部两 Tab。模拟器无激光雷达，AR 画面是空白的，属预期。注意：截图里底部的“导出轨迹/回放轨迹”按钮疑似被悬浮 Tab 栏半遮，内容可能需要 ScrollView 或底部留白——真机验收时确认。
 - 下一步真机：在 Xcode 里登 Apple ID、选 Personal Team；iPhone 16 Pro 数据线连 Mac、点信任；目标改成真机再跑。真机上再验收点云、轨迹、自定义轨迹、分屏照片匹配、颜色采样、轨迹回放相机摆位。
-- 2026-12-10 真机第一次跑：目标已切到真机 iPhone（iOS 27.2.1）；Apple ID azwlmys@gmail.com 已在 Xcode 里，Team 选了“博 栗 (Personal Team)”；自动签名一开始报缺 iOS Development 证书，重试后 Xcode 自己建好了证书（Q6JRDL86A5），签名已通。真机 build 到 138/142 后 Xcode 弹“Developer Mode disabled”：须在 iPhone 上开开发者模式（设置 → 隐私与安全性 → 开发者模式 → 打开，手机会重启），开了再跑。注意：Xcode 27 里模拟器窗口在 Device Hub 应用里，不在旧 Simulator 应用里。
+- 2026-12-10 真机第一次跑：目标已切到真机 iPhone（iOS 27.2.1）；Apple ID 已在 Xcode 里登录，Team 选了 Personal Team；自动签名一开始报缺 iOS Development 证书，重试后 Xcode 自己建好了证书，签名已通。真机 build 到 138/142 后 Xcode 弹“Developer Mode disabled”：须在 iPhone 上开开发者模式（设置 → 隐私与安全性 → 开发者模式 → 打开，手机会重启），开了再跑。注意：Xcode 27 里模拟器窗口在 Device Hub 应用里，不在旧 Simulator 应用里。
 - 信任完第三轮：安装成功，但启动失败，报错“The application failed to launch.”（CoreDeviceError 10002，The request to open "com.libo.lidarscan" failed）。最可能的原因是启动那一刻手机锁屏了——Xcode 只能在手机解锁亮屏时拉起 App。用户直接点手机上的 App 图标，App 正常打开了（17:31）。
 - 第四轮（手机已解锁、App 已在前台）：Cmd+R 后状态变“Running LiDARScan on iPhone”，调试器已挂上，App 在真机上跑起来了。下一步真机验收：点“开始扫描”看点云/点数、颜色、轨迹记录与导出。
 - 2026-12-10 17:35 用户报两点：① 底部“导出轨迹/回放轨迹”按钮太低点不到；② 顺便换个图标。③ 随后又报“清空重扫”好像不管用。根因：① ScrollView 底部内容被 Tab 栏盖住——ContentView 扫描页 VStack 底部加了 100pt 留白；③ “清空重扫”只清了 MeshStore 的 chunks，没清 ARSession 里的 mesh anchor——扫描还开着时下一帧回调就把旧 mesh 加回来，画面上线框也没消失，看着像没反应。修法：MeshStore.reset() 递增 resetGeneration，ScannerView.updateUIView 检测到变化时删画面节点、重开 session 带 [.resetTracking, .removeExistingAnchors]；TrajectoryStore.reset() 顺带下次采样重定原点。图标：新画了深蓝底 + 青色点云房间角 + 扫描光束的 AppIcon（1024 PNG，Assets.xcassets/AppIcon.appiconset，pbxproj 已接 Resources 与 ASSETCATALOG_COMPILER_APPICON_NAME，gen_project.py 同步更新；图标没加“由谬思思生成”水印——加了会在 App 里露出来）。2026-12-10 17:41 新版 build 通过、已在真机跑起来，待用户验收三项；用户已确认线框可见。
