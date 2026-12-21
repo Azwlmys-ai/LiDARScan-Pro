@@ -793,6 +793,7 @@ struct ContentView: View {
                         .disabled(isExporting || isScanDataLocked)
                         .confirmationDialog("选择导出格式", isPresented: $showExportOptions,
                                             titleVisibility: .visible) {
+                            Button("全部导出（一键所有格式）") { exportAll() }
                             Button("PLY 原始稠密点云") { export(.ply) }
                             Button("PLY 清理点云") { export(.plyCleaned) }
                             Button("PLY 距离着色") { export(.plyDistanceColored) }
@@ -1537,6 +1538,64 @@ struct ContentView: View {
                     self.statusText = "导出失败：\(error.localizedDescription)"
                     self.isExporting = false
                 }
+            }
+        }
+    }
+
+    /// 全部导出（2026-12-21 测试用）：后台依次导所有格式，逐个报进度，
+    /// 单个失败不中断其余，最后汇总成功/失败数并一次分享全部文件。
+    private func exportAll() {
+        guard !isExporting else { return }
+        isExporting = true
+        let withColor = exportColor
+        let recovered = meshStore.isRecoveredReadOnly
+        let frameCount = meshStore.datasetFrameCount
+        statusText = "正在全部导出…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            var urls: [URL] = []
+            var failures: [String] = []
+            var jobs: [(String, () throws -> URL)] = []
+            let formats: [ExportFormat] = [.ply, .plyCleaned, .plyDistanceColored,
+                                           .xyz, .e57, .las, .pcd, .pts]
+                + (recovered ? [] : [.obj, .usdz])
+            for format in formats {
+                jobs.append((format.label, {
+                    try Exporters.export(meshStore: self.meshStore, format: format,
+                                         withColor: withColor).url
+                }))
+            }
+            jobs.append(("轨迹", { try Exporters.exportTrajectory(store: self.trajectoryStore) }))
+            jobs.append(("CAD 数据包", {
+                try Exporters.exportCADPackage(meshStore: self.meshStore,
+                                               trajectoryStore: self.trajectoryStore)
+            }))
+            if !recovered, frameCount > 0 {
+                jobs.append(("数据集", { try self.meshStore.datasetExportURL() }))
+                jobs.append(("COLMAP 数据集", {
+                    try Exporters.exportCOLMAP(meshStore: self.meshStore)
+                }))
+            }
+            for (index, job) in jobs.enumerated() {
+                DispatchQueue.main.async {
+                    self.statusText = "全部导出中 \(index + 1)/\(jobs.count)：\(job.0)…"
+                }
+                do { urls.append(try job.1()) }
+                catch { failures.append("\(job.0)：\(error.localizedDescription)") }
+            }
+            DispatchQueue.main.async {
+                self.isExporting = false
+                if !urls.isEmpty {
+                    self.history.append(ScanRecord(
+                        name: "全部导出 \(urls.count) 个文件", date: Date(),
+                        detail: "成功 \(urls.count)/\(jobs.count)"
+                            + (failures.isEmpty ? "" : " · 失败 \(failures.count)"),
+                        urls: urls))
+                    self.shareURLs = urls
+                    self.showShare = true
+                }
+                self.statusText = failures.isEmpty
+                    ? "全部导出完成：\(urls.count) 个成功，选存到文件或 AirDrop"
+                    : "全部导出完成：成功 \(urls.count) 个，失败 \(failures.count) 个（\(failures.joined(separator: "；"))）"
             }
         }
     }

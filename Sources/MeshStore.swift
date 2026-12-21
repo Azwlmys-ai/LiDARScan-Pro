@@ -27,7 +27,7 @@ struct FusionKeyframe {
 /// 扫描反馈种类（2026-12-13 第一批）：与 MeshStore.scanFeedback 文字同一次
 /// 判定、同一次发布，优先级 跟踪 > 太快 > 太近 > 太远 > 深度少 > 正常。
 /// 界面靠它做胶囊仲裁、教练期间藏提示，不再猜字符串。
-enum ScanFeedbackKind { case tracking, tooFast, tooNear, tooFar, sparse, normal }
+enum ScanFeedbackKind { case tracking, breakpoint, tilt, tooFast, tooNear, tooFar, sparse, normal }
 
 
 /// 楼层进度 + 补洞引导阈值（2026-12-15 第 4/5 项，照 2026-12-13 规划）。
@@ -453,6 +453,13 @@ final class MeshStore: ObservableObject {
     private var lastRawNormalTransform: simd_float4x4?
     private var lastRawNormalTime: TimeInterval = 0
     private var jumpCorrectionCount = 0
+    /// 断点提示（2026-12-21）：跳变校正/长间隙恢复后置位，胶囊持续提示
+    /// 回断点补扫拼接，到期自动消失。frame.timestamp 时钟。
+    private var breakpointUntil: TimeInterval = 0
+    private var breakpointText = ""
+    /// 倾斜监测轨迹采样（2 秒一个，cap 600）：同地高度差/持续下坠判定
+    private var tiltTrail: [(t: TimeInterval, p: SIMD3<Float>)] = []
+    private var tiltWarnUntil: TimeInterval = 0
     /// 最新帧的校正位姿（setLatestFrame 时快照，取色投影用）
     private var latestCorrectedTransform: simd_float4x4?
 
@@ -1023,8 +1030,12 @@ final class MeshStore: ObservableObject {
     /// 深度少只说「可能有漏扫」——抽样统计分不清玻璃/黑物/真漏扫，不下定论。
     private static func feedback(trackingNormal: Bool, linear: Float, angular: Float,
                                  config: GateConfig,
-                                 stats: DepthStats?) -> (kind: ScanFeedbackKind, text: String) {
+                                 stats: DepthStats?,
+                                 breakpoint: String? = nil,
+                                 tilt: Bool = false) -> (kind: ScanFeedbackKind, text: String) {
         if !trackingNormal { return (.tracking, "跟踪不稳，请停下对准已扫过的地方") }
+        if let breakpoint { return (.breakpoint, breakpoint) }
+        if tilt { return (.tilt, "高度在漂移：地图可能倾斜，回到起点绕一圈闭环，或停下对准已扫过的地方") }
         if linear > config.feedbackLinear || angular > config.feedbackAngular {
             return (.tooFast, "走太快了，请慢一点、转身慢一点")
         }
@@ -1225,9 +1236,15 @@ final class MeshStore: ObservableObject {
                 let longGapJump = dt > 4 && dt <= 12
                     && disp > 2.5 + 0.8 * Float(dt)
                 let hugeJump = dt <= 30 && disp > 10
+                if dt > 4, dt <= 30 {
+                    breakpointUntil = now + 20
+                    breakpointText = "断点：刚才中断了约 \(Int(dt)) 秒，这段可能没扫上，回到断点处慢扫一遍补拼接"
+                }
                 if instantJump || gapJump || longGapJump || hugeJump {
                     worldCorrection = worldCorrection * prevRaw * simd_inverse(rawTransform)
                     jumpCorrectionCount += 1
+                    breakpointUntil = now + 20
+                    breakpointText = "断点：位置跳变已校正，回到刚才的地方慢扫一遍补拼接"
                     // 分屏平滑瞬切重置，不让 EMA 拖着横飞
                     demoSmoothCamera = nil
                     demoSmoothTime = 0
@@ -1300,8 +1317,51 @@ final class MeshStore: ObservableObject {
                 self.centerDistance = center
             }
         }
+        // 倾斜监测（2026-12-21 办公室末段 11.6 度下沉教训）：2 秒采样轨迹，
+        // 同地（XZ 2.5 米内、隔 30 秒以上）高度差 >0.8 米，或 20 秒内水平
+        // 走 >6 米高度掉 >1.2 米，判漂移报警。真下楼/坡道也会报，文案只说
+        // 可能倾斜、给闭环动作，不下定论。房间模式才判（物件模式高度无义）。
+        var breakpointNow: String?
+        var tiltNow = false
+        lock.lock()
+        if now < breakpointUntil { breakpointNow = breakpointText }
+        if trackingNormal, mode == .room {
+            if tiltTrail.last.map({ now - $0.t >= 2 }) ?? true {
+                tiltTrail.append((t: now, p: pose.position))
+                if tiltTrail.count > 600 { tiltTrail.removeFirst(tiltTrail.count - 600) }
+            }
+            if now >= tiltWarnUntil {
+                for s in tiltTrail where now - s.t >= 30 {
+                    let dxz = simd_distance(SIMD2<Float>(pose.position.x, pose.position.z),
+                                            SIMD2<Float>(s.p.x, s.p.z))
+                    if dxz <= 2.5, abs(pose.position.y - s.p.y) > 0.8 {
+                        tiltWarnUntil = now + 30; break
+                    }
+                }
+                // 相对运行最高水平下坠 >0.6 米（本档回测 155s 报警、
+                // 漂移前自然下坠最大 0.16 米零误报；真下楼也会报）
+                if now >= tiltWarnUntil, tiltTrail.count >= 8 {
+                    let recent = tiltTrail.suffix(3).map { $0.p.y }.sorted()[1]
+                    if let peak = tiltTrail.filter({ now - $0.t >= 15 })
+                        .map({ $0.p.y }).max(), peak - recent > 0.6 {
+                        tiltWarnUntil = now + 30
+                    }
+                }
+                if now >= tiltWarnUntil,
+                   let old = tiltTrail.last(where: { now - $0.t >= 20 }) {
+                    let dxz = simd_distance(SIMD2<Float>(pose.position.x, pose.position.z),
+                                            SIMD2<Float>(old.p.x, old.p.z))
+                    if dxz > 6, old.p.y - pose.position.y > 1.2 {
+                        tiltWarnUntil = now + 30
+                    }
+                }
+            }
+            tiltNow = now < tiltWarnUntil
+        }
+        lock.unlock()
         let result = Self.feedback(trackingNormal: trackingNormal, linear: linear,
-                                   angular: angular, config: config, stats: stats)
+                                   angular: angular, config: config, stats: stats,
+                                   breakpoint: breakpointNow, tilt: tiltNow)
         publishScanFeedback(kind: result.kind, text: result.text, now: now)
         noteScanGuidance(frame: frame, correctedTransform: correctedTransform,
                          trackingNormal: trackingNormal, linear: linear,
@@ -2732,6 +2792,8 @@ final class MeshStore: ObservableObject {
         lastRawNormalTransform = nil
         lastRawNormalTime = 0
         jumpCorrectionCount = 0
+        breakpointUntil = 0; breakpointText = ""
+        tiltTrail = []; tiltWarnUntil = 0
         latestCorrectedTransform = nil
         smoothedLinear = 0
         smoothedAngular = 0

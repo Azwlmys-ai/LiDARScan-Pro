@@ -3183,18 +3183,11 @@ enum AutoSaveStore {
                            slot: slotNames[targetIndex], sequence: sequence)
     }
 
-    /// 写完 synchronize 再关：进程被杀时系统页缓存本来就在，这一步是给
-    /// 整机重启/断电留的余量；几 MB 一轮，代价可接受
+    /// 只写不 fsync（2026-12-21）：进程被杀时系统页缓存本来就在，自动档
+    /// 照样可恢复；fsync 每轮强制落盘是扫描卡顿来源之一，整机断电丢
+    /// 最后一轮自动档的代价可接受（双槽还有上一轮）。
     private static func writeAndSync(_ data: Data, to url: URL) throws {
         try data.write(to: url)
-        let handle = try FileHandle(forWritingTo: url)
-        do {
-            try handle.synchronize()
-            try handle.close()
-        } catch {
-            try? handle.close()
-            throw error
-        }
     }
 
     private static func encodePoints(
@@ -3522,7 +3515,7 @@ final class ScanAutoSaver: ObservableObject {
     @Published private(set) var statusText = "自动保存：还没有"
     @Published private(set) var lastSaveFailed = false
 
-    private let queue = DispatchQueue(label: "com.lidarscan.autosave", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "com.lidarscan.autosave", qos: .utility)
     private let lock = NSLock()
     private weak var meshStore: MeshStore?
     private weak var trajectoryStore: TrajectoryStore?
@@ -3592,8 +3585,11 @@ final class ScanAutoSaver: ObservableObject {
                                       annotations: probe.annotations)
         lock.lock()
         let changed = fingerprint != lastHandled
+        // 点越多一轮编码/写盘越重（132 万点约 20MB）：80 万点以上降频到
+        // 45 秒，减轻扫描卡顿；崩溃最多多丢约 25 秒，保命能力保留。
+        let effectiveInterval = probe.pointCount > 800_000 ? 45.0 : Self.interval
         let due = lastAttemptGeneration != probe.generation
-            || (lastAttemptAt.map { Date().timeIntervalSince($0) >= Self.interval } ?? true)
+            || (lastAttemptAt.map { Date().timeIntervalSince($0) >= effectiveInterval } ?? true)
         lock.unlock()
         if changed && due { requestSave() }
     }
