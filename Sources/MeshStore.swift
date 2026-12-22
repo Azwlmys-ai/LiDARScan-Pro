@@ -1026,7 +1026,7 @@ final class MeshStore: ObservableObject {
         }
     }
 
-    /// 一句扫描反馈 + 种类。优先级：跟踪 > 太快 > 太近 > 太远 > 深度少 > 正常。
+    /// 一句扫描反馈 + 种类。优先级：跟踪 > 断点 > 倾斜 > 太快 > 太近 > 太远 > 深度少 > 正常。
     /// 深度少只说「可能有漏扫」——抽样统计分不清玻璃/黑物/真漏扫，不下定论。
     private static func feedback(trackingNormal: Bool, linear: Float, angular: Float,
                                  config: GateConfig,
@@ -1236,7 +1236,10 @@ final class MeshStore: ObservableObject {
                 let longGapJump = dt > 4 && dt <= 12
                     && disp > 2.5 + 0.8 * Float(dt)
                 let hugeJump = dt <= 30 && disp > 10
-                if dt > 4, dt <= 30 {
+                // 中断提示不设上限：旧逻辑 dt>30 秒静默无提示，长中断
+                // 恰恰最该提示补扫（2026-12-22 回放核查发现）
+                let interrupted = dt > 4
+                if interrupted {
                     breakpointUntil = now + 20
                     breakpointText = "断点：刚才中断了约 \(Int(dt)) 秒，这段可能没扫上，回到断点处慢扫一遍补拼接"
                 }
@@ -1244,7 +1247,10 @@ final class MeshStore: ObservableObject {
                     worldCorrection = worldCorrection * prevRaw * simd_inverse(rawTransform)
                     jumpCorrectionCount += 1
                     breakpointUntil = now + 20
-                    breakpointText = "断点：位置跳变已校正，回到刚才的地方慢扫一遍补拼接"
+                    // 中断+跳变同时发生时两件事都说，不让跳变文案吞掉中断秒数
+                    breakpointText = interrupted
+                        ? "断点：刚才中断了约 \(Int(dt)) 秒、位置跳变已校正，回到断点处慢扫一遍补拼接"
+                        : "断点：位置跳变已校正，回到刚才的地方慢扫一遍补拼接"
                     // 分屏平滑瞬切重置，不让 EMA 拖着横飞
                     demoSmoothCamera = nil
                     demoSmoothTime = 0
@@ -1318,12 +1324,25 @@ final class MeshStore: ObservableObject {
             }
         }
         // 倾斜监测（2026-12-21 办公室末段 11.6 度下沉教训）：2 秒采样轨迹，
-        // 同地（XZ 2.5 米内、隔 30 秒以上）高度差 >0.8 米，或 20 秒内水平
-        // 走 >6 米高度掉 >1.2 米，判漂移报警。真下楼/坡道也会报，文案只说
-        // 可能倾斜、给闭环动作，不下定论。房间模式才判（物件模式高度无义）。
+        // 同地（XZ 2.5 米内、隔 30 秒以上）高度差 >0.8 米，或下坠判据，
+        // 判漂移报警。房间模式才判（物件模式高度无义）。
+        // 楼梯豁免（2026-12-22，7 层档回放旧逻辑 5 次全是爬楼误报）：
+        // 近 45 秒呈楼梯形态——持续单调爬升/下降（净高变化 >=0.8 米、
+        // 单调比 >=0.55、逆向回撤 <=0.45 米）、水平范围有界（包围盒对角
+        // <=10 米，楼梯间折返）、速率 0.025-0.35 米/秒——时，同地高度差
+        // 不报（高度差近层高整数倍时速率可放宽）。下坠判据阈值保留，
+        // 只加区分门：峰值样本年龄 15-60 秒、峰值点与当前水平距 >6 米、
+        // 近 10 秒仍在掉高、且非楼梯形态下降才报——正常下楼不报，
+        // 水平走廊下坠（办公室档回放 156.8s）照报。回放脚本
+        // hidden_files/tilt-stair-2026-12-22/replay.py。
         var breakpointNow: String?
         var tiltNow = false
         lock.lock()
+        // 跟踪不稳时反馈胶囊被「跟踪不稳」占住（优先级 tracking >
+        // breakpoint），断点提示的 20 秒只算跟踪正常的时间：不稳期间
+        // 顺延到期，免得提示还没露面就过期被吞（2026-12-22 核查）
+        if !trackingNormal, now < breakpointUntil { breakpointUntil = now + 20 }
+        if !trackingNormal, now < tiltWarnUntil { tiltWarnUntil = now + 30 }
         if now < breakpointUntil { breakpointNow = breakpointText }
         if trackingNormal, mode == .room {
             if tiltTrail.last.map({ now - $0.t >= 2 }) ?? true {
@@ -1331,23 +1350,83 @@ final class MeshStore: ObservableObject {
                 if tiltTrail.count > 600 { tiltTrail.removeFirst(tiltTrail.count - 600) }
             }
             if now >= tiltWarnUntil {
+                // 近 45 秒楼梯形态：(形态+速率成立, 仅形态成立)
+                func recentStair(sign: Float) -> (ok: Bool, shape: Bool) {
+                    let win = tiltTrail.filter { now - $0.t <= 45 }
+                    guard win.count >= 10, let first = win.first,
+                          now - first.t >= 20 else { return (false, false) }
+                    let net = pose.position.y - first.p.y
+                    guard sign * net >= 0.8 else { return (false, false) }
+                    var totalVariation: Float = 0
+                    var extremum = first.p.y
+                    var reversal: Float = 0
+                    var minX = first.p.x, maxX = first.p.x
+                    var minZ = first.p.z, maxZ = first.p.z
+                    var prevY = first.p.y
+                    for s in win.dropFirst() {
+                        totalVariation += abs(s.p.y - prevY); prevY = s.p.y
+                        if sign > 0 {
+                            extremum = max(extremum, s.p.y)
+                            reversal = max(reversal, extremum - s.p.y)
+                        } else {
+                            extremum = min(extremum, s.p.y)
+                            reversal = max(reversal, s.p.y - extremum)
+                        }
+                        minX = min(minX, s.p.x); maxX = max(maxX, s.p.x)
+                        minZ = min(minZ, s.p.z); maxZ = max(maxZ, s.p.z)
+                    }
+                    totalVariation += abs(pose.position.y - prevY)
+                    if sign > 0 {
+                        reversal = max(reversal, extremum - pose.position.y)
+                    } else {
+                        reversal = max(reversal, pose.position.y - extremum)
+                    }
+                    minX = min(minX, pose.position.x); maxX = max(maxX, pose.position.x)
+                    minZ = min(minZ, pose.position.z); maxZ = max(maxZ, pose.position.z)
+                    let mono = totalVariation > 0 ? abs(net) / totalVariation : 0
+                    let diag = hypot(maxX - minX, maxZ - minZ)
+                    let shape = mono >= 0.55 && reversal <= 0.45 && diag <= 10
+                    let rate = abs(net) / Float(now - first.t)
+                    return (shape && rate >= 0.025 && rate <= 0.35, shape)
+                }
+                func nearFloorMultiple(_ dy: Float) -> Bool {
+                    for h: Float in [2.4, 2.8, 3.0, 3.2] {
+                        for k in 1...6 where abs(abs(dy) - Float(k) * h) <= 0.7 {
+                            return true
+                        }
+                    }
+                    return false
+                }
+                let stairUp = recentStair(sign: 1)
+                let stairDown = recentStair(sign: -1)
                 for s in tiltTrail where now - s.t >= 30 {
                     let dxz = simd_distance(SIMD2<Float>(pose.position.x, pose.position.z),
                                             SIMD2<Float>(s.p.x, s.p.z))
                     if dxz <= 2.5, abs(pose.position.y - s.p.y) > 0.8 {
+                        let stair = pose.position.y > s.p.y ? stairUp : stairDown
+                        if stair.ok || (stair.shape
+                                        && nearFloorMultiple(pose.position.y - s.p.y)) {
+                            continue
+                        }
                         tiltWarnUntil = now + 30; break
                     }
                 }
-                // 相对运行最高水平下坠 >0.6 米（本档回测 155s 报警、
-                // 漂移前自然下坠最大 0.16 米零误报；真下楼也会报）
-                if now >= tiltWarnUntil, tiltTrail.count >= 8 {
+                // 相对最高水平下坠 >0.6 米（阈值保留；区分门见上：
+                // 办公室档回放新旧同在 156.8s 首报、漂移前零误报）
+                if now >= tiltWarnUntil, tiltTrail.count >= 8, !stairDown.ok {
                     let recent = tiltTrail.suffix(3).map { $0.p.y }.sorted()[1]
-                    if let peak = tiltTrail.filter({ now - $0.t >= 15 })
-                        .map({ $0.p.y }).max(), peak - recent > 0.6 {
+                    let ago10 = tiltTrail.last(where: { now - $0.t >= 10 })
+                    let ongoingDrop = ago10.map { pose.position.y < $0.p.y - 0.1 } ?? false
+                    if ongoingDrop,
+                       let peak = tiltTrail.filter({ now - $0.t >= 15 && now - $0.t <= 60 })
+                           .max(by: { $0.p.y < $1.p.y }),
+                       peak.p.y - recent > 0.6,
+                       simd_distance(SIMD2<Float>(pose.position.x, pose.position.z),
+                                     SIMD2<Float>(peak.p.x, peak.p.z)) > 6 {
                         tiltWarnUntil = now + 30
                     }
                 }
-                if now >= tiltWarnUntil,
+                if now >= tiltWarnUntil, !stairDown.ok,
                    let old = tiltTrail.last(where: { now - $0.t >= 20 }) {
                     let dxz = simd_distance(SIMD2<Float>(pose.position.x, pose.position.z),
                                             SIMD2<Float>(old.p.x, old.p.z))

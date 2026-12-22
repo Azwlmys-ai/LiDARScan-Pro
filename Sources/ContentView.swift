@@ -1036,7 +1036,7 @@ struct ContentView: View {
                             .font(.caption)
                             .foregroundColor(.secondary)
                         if manifest.hasWorldMap == false {
-                            Text("无定位地图：不能 AR 原位对照；能看 3D、导 PLY\(manifest.worldMapFailureReason.map { "（\($0)）" } ?? "")")
+                            Text("无定位地图：不能同坐标续扫、不能 AR 原位对照；能看 3D、导 PLY\(manifest.worldMapFailureReason.map { "（\($0)）" } ?? "")")
                                 .font(.caption.weight(.medium))
                                 .foregroundColor(.orange)
                         }
@@ -1252,7 +1252,7 @@ struct ContentView: View {
                             self.statusText = "已保存扫描 \(savedTime)：\(count) 个稠密点、融合关键帧 \(fusionCount) 帧、无定位地图；当前扫描还留着，没清空"
                             self.pendingConfirmation = .saveResult(
                                 title: "已保存（无定位地图）",
-                                message: "\(savedTime) 已存进「我的扫描」：\(count) 个稠密点、轨迹 \(samples.count) 点、融合关键帧 \(fusionCount) 帧。定位地图没存下（\(reason)），所以不能 AR 原位对照；能看 3D 点云\(fusionCount > 0 ? "和融合模型" : "")、导 PLY。当前扫描还留着，没清空。")
+                                message: "\(savedTime) 已存进「我的扫描」：\(count) 个稠密点、轨迹 \(samples.count) 点、融合关键帧 \(fusionCount) 帧。定位地图没存下（\(reason)），这份存档没有存全：重开不能同坐标续扫、也不能 AR 原位对照；能看 3D 点云\(fusionCount > 0 ? "和融合模型" : "")、导 PLY。当前扫描还留着，没清空。")
                         }
                         // 存档已写完并回读校验通过才清自动档（降级档同口径）；
                         // 数据没再变不重写，接着扫数据一变自动保存照常
@@ -2287,9 +2287,9 @@ private enum PendingConfirmation: Identifiable {
         switch self {
         case .saveDespiteMapping(let status):
             if status == nil {
-                return "现在读不到定位地图的建图状态（可能已停止扫描、会话暂停了）。仍要保存的话，会短暂开启相机抓定位地图，不收新点，画面可能短暂变黑，不是重新扫描。抓到了以后也可能认不出位置；抓不到会照样保存点云、轨迹和融合帧，只是不能 AR 原位对照。想提高认回机会就取消，开始扫描后慢慢环视已扫处，等建图好些再保存。"
+                return "现在读不到定位地图的建图状态（可能已停止扫描、会话暂停了）。仍要保存的话，会短暂开启相机抓定位地图，不收新点，画面可能短暂变黑，不是重新扫描。抓到了以后也可能认不出位置；抓不到会照样保存点云、轨迹和融合帧，但存档不全：重开不能同坐标续扫、也不能 AR 原位对照（只能看 3D、导 PLY）。想提高认回机会就取消，开始扫描后慢慢环视已扫处，等建图好些再保存。"
             }
-            return "定位地图还没建好（当前：\(SharedARSession.worldMappingStatusText(status))）。现在保存会短暂开启相机抓定位地图，不收新点，画面可能短暂变黑，不是重新扫描。抓到了以后也可能认不出位置；抓不到会照样保存点云、轨迹和融合帧，只是不能 AR 原位对照。想提高认回机会就取消，慢慢环视已扫处，等建图好些再保存。"
+            return "定位地图还没建好（当前：\(SharedARSession.worldMappingStatusText(status))）。现在保存会短暂开启相机抓定位地图，不收新点，画面可能短暂变黑，不是重新扫描。抓到了以后也可能认不出位置；抓不到会照样保存点云、轨迹和融合帧，但存档不全：重开不能同坐标续扫、也不能 AR 原位对照（只能看 3D、导 PLY）。想提高认回机会就取消，慢慢环视已扫处，等建图好些再保存。"
         case .openSaved(_, let currentDataText):
             return "当前还有数据（\(currentDataText)）。打开已保存扫描会清空这些当前数据、停下轨迹记录，清空后找不回来；已保存的存档不受影响。要继续吗？"
         case .deleteSaved(let summary):

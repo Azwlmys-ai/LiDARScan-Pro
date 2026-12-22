@@ -273,14 +273,15 @@ final class TrajectoryStore: ObservableObject {
     }
 }
 
-/// 轨迹回放页：默认打开「自动地图」（等角投影、单色灰阶，
-/// 黑白/渐变两种风格，见本文件末尾的自动地图一节），可切回原来的三维轨迹
-/// （起点绿、终点红，橙黄色大箭头指行进方向）；下面是播放/暂停 +
-/// 进度条 + 时间，两种看法共用同一个 playTime；右上角“完成”退出。
+/// 轨迹回放页（2026-12-22 合并）：原来的「自动地图」和「三维轨迹」
+/// 合成一个「分层渐进」——各层地图按真实高度叠放、回放走到哪层亮哪层，
+/// 三维轨迹线（按高度着色）、每 1 米等高线框、地面 1 米网格、右侧逐米
+/// 标尺都在同一张画布上，不再一页平面转圈、一页全程全显；「回环校正」
+/// 保留不动。下面是播放/暂停 + 进度条 + 时间，共用同一个 playTime；
+/// 右上角“完成”退出。
 struct TrajectoryReplayView: View {
     private enum Mode: String, CaseIterable, Identifiable {
-        case autoMap = "自动地图"
-        case threeD = "三维轨迹"
+        case layered = "分层渐进"
         case loop = "回环校正"
         var id: String { rawValue }
     }
@@ -292,8 +293,8 @@ struct TrajectoryReplayView: View {
     /// 所以恢复档照样能看地图。
     private let meshStore: MeshStore
     @Environment(\.dismiss) private var dismiss
-    @State private var mode: Mode = .autoMap
-    /// 建图结果挂在回放页上：切三维再切回来不重建（几十万点只算一次），
+    @State private var mode: Mode = .layered
+    /// 建图结果挂在回放页上：切回环再切回来不重建（几十万点只算一次），
     /// 关页时 cancel，后台任务在检查点自己停。
     @StateObject private var autoMapLoader = AutoMapLoader()
     /// 回环结果也挂在回放页上：切走再切回来不重算，关页取消
@@ -334,14 +335,8 @@ struct TrajectoryReplayView: View {
                     .padding(.vertical, 8)
                     if mode == .loop {
                         LoopClosureView(model: loopModel, samples: samples, meshStore: meshStore)
-                    } else if mode == .autoMap {
-                        AutoMapReplayView(loader: autoMapLoader, playTime: playTime)
                     } else {
-                        TrajectoryReplaySceneView(samples: samples, playTime: playTime)
-                        Text("地面网格 1 米 · 等高线每 1 米（相对起点手机高度）· 轨迹按高度着色 · 箭头指行进方向")
-                            .font(.caption)
-                            .foregroundColor(.secondary)
-                            .padding(.top, 6)
+                        AutoMapReplayView(loader: autoMapLoader, playTime: playTime)
                     }
                     if mode != .loop {
                     HStack(spacing: 12) {
@@ -360,19 +355,19 @@ struct TrajectoryReplayView: View {
                                 .font(.title2)
                         }
                         Slider(value: $playTime, in: 0...max(duration, 0.01))
-                            .tint(mode == .autoMap ? AutoMapStyle.divider : Color.accentColor)
+                            .tint(mode == .layered ? AutoMapStyle.divider : Color.accentColor)
                         Text("\(String(format: "%.1f", playTime))s / \(String(format: "%.1f", duration))s")
                             .font(.footnote)
-                            .foregroundColor(mode == .autoMap ? AutoMapStyle.text : Color.secondary)
+                            .foregroundColor(mode == .layered ? AutoMapStyle.text : Color.secondary)
                             .monospacedDigit()
                     }
                     .padding()
-                    .foregroundColor(mode == .autoMap ? AutoMapStyle.text : Color.primary)
+                    .foregroundColor(mode == .layered ? AutoMapStyle.text : Color.primary)
                     }
                 }
             }
-            .background(mode == .autoMap && samples.count >= 2 ? AutoMapStyle.panel : Color(.systemBackground))
-            .preferredColorScheme(mode == .autoMap ? .dark : nil)
+            .background(mode == .layered && samples.count >= 2 ? AutoMapStyle.panel : Color(.systemBackground))
+            .preferredColorScheme(mode == .layered ? .dark : nil)
             .onAppear {
                 // 进页就后台建图（默认就是地图）；轨迹太少不建
                 if samples.count >= 2 { autoMapLoader.start(samples: samples, meshStore: meshStore) }
@@ -397,227 +392,6 @@ struct TrajectoryReplayView: View {
                 }
             }
         }
-    }
-}
-
-/// 轨迹回放场景：采样点连成线，起点绿球、终点红球；
-/// 橙黄色 3D 大箭头按 playTime 沿线走，箭头指行进方向（2026-12-12 用户要求：
-/// 不要小圆点，要看清往哪走）。方向取轨迹本身的差分，不是相机朝向——
-/// 扫的时候手机常回望、上下摆，相机朝向和人往哪走是两回事。
-struct TrajectoryReplaySceneView: UIViewRepresentable {
-    /// 回放页初始化时取的那份快照（H2），本视图不再回头读 store
-    let samples: [TrajectorySample]
-    let playTime: TimeInterval
-
-    func makeUIView(context: Context) -> SCNView {
-        let view = SCNView(frame: .zero)
-        view.backgroundColor = .black
-        view.allowsCameraControl = true
-        view.autoenablesDefaultLighting = true
-        view.isPlaying = true
-        let scene = SCNScene()
-        view.scene = scene
-        let points = samples.map { $0.position }
-        guard points.count >= 2 else { return view }
-
-        var minP = points[0]
-        var maxP = points[0]
-        for p in points {
-            minP = simd_min(minP, p)
-            maxP = simd_max(maxP, p)
-        }
-
-        // 地面 1 米网格（画在最低整数米高度）+ 每 1 米一条等高线边框带米数标签。
-        // 高度是相对记录起点的手机高度（起点 = 0 米），不是海拔、也不是楼层地面。
-        let floorY = floor(minP.y)
-        scene.rootNode.addChildNode(sceneGridNode(minP: minP, maxP: maxP, y: floorY,
-                                                  color: UIColor(white: 0.35, alpha: 1)))
-        let labelWidth = CGFloat(max(simd_length(maxP - minP) * 0.07, 0.5))
-        var h = floorY
-        while h <= ceil(maxP.y) + 0.001 {
-            let x0 = minP.x - 1, x1 = maxP.x + 1, z0 = minP.z - 1, z1 = maxP.z + 1
-            let corners = [SIMD3<Float>(x0, h, z0), SIMD3<Float>(x1, h, z0),
-                           SIMD3<Float>(x1, h, z1), SIMD3<Float>(x0, h, z1)]
-            scene.rootNode.addChildNode(SCNNode(geometry: SCNGeometry.lineStrip(
-                points: corners, indices: [0, 1, 1, 2, 2, 3, 3, 0],
-                color: UIColor.systemCyan.withAlphaComponent(0.45))))
-            let label = sceneLabelNode(h == 0 ? "0m" : String(format: "%+.0fm", Double(h)), width: labelWidth)
-            label.simdPosition = SIMD3<Float>(x0, h, z1)
-            scene.rootNode.addChildNode(label)
-            h += 1
-        }
-
-        // 轨迹线按高度分段着色（每 1 米一档，蓝→青→绿→黄→橙→红循环），
-        // 爬楼时一眼看出爬到哪一档；分段按线段中点高度归档。
-        let palette: [UIColor] = [.systemBlue, .systemCyan, .systemGreen, .systemYellow, .systemOrange, .systemRed, .systemPurple]
-        var bands: [Int: [UInt32]] = [:]
-        for i in 0..<(points.count - 1) {
-            let band = Int(floor((points[i].y + points[i + 1].y) * 0.5))
-            bands[band, default: []].append(contentsOf: [UInt32(i), UInt32(i + 1)])
-        }
-        for (band, indices) in bands {
-            let color = palette[((band % palette.count) + palette.count) % palette.count]
-            scene.rootNode.addChildNode(SCNNode(geometry: SCNGeometry.lineStrip(points: points, indices: indices, color: color)))
-        }
-
-        // 标记大小随场景尺度走：固定几厘米的球在爬 5 楼那种大场景里根本看不见。
-        // 箭头长约对角线的 6%（楼梯十几米对角线 → 约 1 米长的大箭头），
-        // 小房间也有 25 厘米保底；起终点球跟着放大。
-        let diagonal = simd_length(maxP - minP)
-        let arrowLength = min(max(diagonal * 0.06, 0.25), 1.4)
-        let ballRadius = CGFloat(min(max(diagonal * 0.008, 0.05), 0.18))
-
-        // 起点绿球、终点红球
-        let startBall = SCNNode(geometry: sphere(radius: ballRadius, color: .systemGreen))
-        startBall.simdPosition = points.first!
-        scene.rootNode.addChildNode(startBall)
-        let endBall = SCNNode(geometry: sphere(radius: ballRadius, color: .systemRed))
-        endBall.simdPosition = points.last!
-        scene.rootNode.addChildNode(endBall)
-
-        // 播放标记：橙黄色大箭头，沿轨迹走、指行进方向
-        let marker = arrowNode(length: arrowLength)
-        scene.rootNode.addChildNode(marker)
-        context.coordinator.marker = marker
-        updateMarker(context.coordinator)
-
-        // 相机按包围盒对角线摆位，看全整条轨迹加网格
-        let center = (minP + maxP) * 0.5
-        let dist = sceneFitDistance(minP: minP, maxP: maxP)
-        let cameraNode = SCNNode()
-        cameraNode.camera = SCNCamera()
-        // B1：近裁剪面改 0.01（默认 1.0 时离目标不到 1 米画面会被整个裁掉，
-        // 30cm 小物件回放看不见）
-        cameraNode.camera?.zNear = 0.01
-        cameraNode.camera?.zFar = Double(max(dist * 4, 100))
-        cameraNode.camera?.fieldOfView = 60
-        cameraNode.simdPosition = center + simd_normalize(SIMD3<Float>(0.8, 0.55, 1)) * dist
-        cameraNode.look(at: SCNVector3(center))
-        scene.rootNode.addChildNode(cameraNode)
-        view.pointOfView = cameraNode
-        return view
-    }
-
-    func updateUIView(_ view: SCNView, context: Context) {
-        // 播放和拖进度条都走这里：位置、朝向一起更新
-        updateMarker(context.coordinator)
-    }
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    final class Coordinator {
-        var marker: SCNNode?
-        /// 上一次的有效行进方向：整条轨迹都算不出方向时兜底，箭头别乱转
-        var lastDirection = SIMD3<Float>(0, 0, 1)
-    }
-
-    /// 把箭头摆到当前时刻的位置并转到行进方向。
-    /// 箭头本地朝向是 +Z（箭头尖在 +Z），用四元数把 +Z 转到行进方向。
-    private func updateMarker(_ coordinator: Coordinator) {
-        guard let marker = coordinator.marker else { return }
-        marker.simdPosition = position(at: playTime)
-        if let direction = direction(at: playTime) {
-            coordinator.lastDirection = direction
-        }
-        marker.simdOrientation = simd_quatf(from: SIMD3<Float>(0, 0, 1),
-                                            to: coordinator.lastDirection)
-    }
-
-    /// 当前时刻的行进方向（轨迹差分，不是相机朝向）。
-    /// 先用前后一小段时间的中心差分平滑（采样点本身带抖动，逐点差分箭头会哆嗦），
-    /// 走得慢就逐步放大窗口；停着不动时窗口里没位移，退回找来时那段路的方向，
-    /// 箭头保持停下前的朝向，不乱转。拖进度条时同样按这个算，结果确定、不依赖播放历史。
-    private func direction(at playTime: TimeInterval) -> SIMD3<Float>? {
-        guard samples.count >= 2 else { return nil }
-        for window in [0.75, 1.5, 3.0, 6.0] as [TimeInterval] {
-            let delta = position(at: playTime + window) - position(at: playTime - window)
-            if simd_length(delta) >= 0.12 { return simd_normalize(delta) }
-        }
-        // 长时间停顿：往回找第一个离当前位置够远的采样点，方向 = 来时方向
-        let here = position(at: playTime)
-        let tAbs = samples.first!.timestamp + playTime
-        for sample in samples.reversed() where sample.timestamp <= tAbs {
-            let delta = here - sample.position
-            if simd_length(delta) >= 0.15 { return simd_normalize(delta) }
-        }
-        // 刚开头就停着：往前找即将走的方向
-        for sample in samples where sample.timestamp >= tAbs {
-            let delta = sample.position - here
-            if simd_length(delta) >= 0.15 { return simd_normalize(delta) }
-        }
-        return nil
-    }
-
-    /// 橙黄色 3D 大箭头：橙色锥体箭头尖 + 黄色杆 + 红色尾翼，
-    /// 本地 +Z 是前方、原点在箭头中心。恒定色不受光照影响，黑底上醒目。
-    private func arrowNode(length: Float) -> SCNNode {
-        let node = SCNNode()
-        func constant(_ color: UIColor) -> SCNMaterial {
-            let m = SCNMaterial()
-            m.diffuse.contents = color
-            m.lightingModel = .constant
-            return m
-        }
-        // 锥体/圆柱本来沿 Y 轴，绕 X 转 90 度让它们沿 Z（锥尖朝 +Z）
-        let headLength = length * 0.45
-        let head = SCNNode(geometry: SCNCone(topRadius: 0,
-                                             bottomRadius: CGFloat(length * 0.17),
-                                             height: CGFloat(headLength)))
-        head.geometry?.materials = [constant(.systemOrange)]
-        head.simdOrientation = simd_quatf(angle: .pi / 2, axis: SIMD3<Float>(1, 0, 0))
-        head.simdPosition = SIMD3<Float>(0, 0, length / 2 - headLength / 2)
-        node.addChildNode(head)
-
-        let shaftLength = length - headLength
-        let shaft = SCNNode(geometry: SCNCylinder(radius: CGFloat(length * 0.06),
-                                                  height: CGFloat(shaftLength)))
-        shaft.geometry?.materials = [constant(.systemYellow)]
-        shaft.simdOrientation = simd_quatf(angle: .pi / 2, axis: SIMD3<Float>(1, 0, 0))
-        shaft.simdPosition = SIMD3<Float>(0, 0, -length / 2 + shaftLength / 2)
-        node.addChildNode(shaft)
-
-        // 尾翼：两片十字薄板，像小飞镖的尾巴，前后一眼分得清
-        for vertical in [true, false] {
-            let fin = SCNNode(geometry: SCNBox(
-                width: CGFloat(vertical ? length * 0.02 : length * 0.3),
-                height: CGFloat(vertical ? length * 0.3 : length * 0.02),
-                length: CGFloat(length * 0.2), chamferRadius: 0))
-            fin.geometry?.materials = [constant(.systemRed)]
-            fin.simdPosition = SIMD3<Float>(0, 0, -length / 2 + length * 0.1)
-            node.addChildNode(fin)
-        }
-        return node
-    }
-
-    /// 按 playTime（相对第一帧）在采样点之间线性插值，算出箭头位置。
-    /// 超出两头先夹住（方向差分会问到负时间，旧写法会错落到终点）。
-    /// L7：采样时间单调不减，二分查找定位所在线段，不再每帧从头线性扫
-    /// （方向差分每帧要问好几次，长轨迹线性扫会明显费时）。
-    private func position(at playTime: TimeInterval) -> SIMD3<Float> {
-        guard samples.count >= 2 else { return samples.first?.position ?? SIMD3<Float>(0, 0, 0) }
-        let total = samples.last!.timestamp - samples.first!.timestamp
-        let tAbs = samples.first!.timestamp + min(max(playTime, 0), total)
-        if tAbs <= samples.first!.timestamp { return samples.first!.position }
-        if tAbs >= samples.last!.timestamp { return samples.last!.position }
-        // 不变式：samples[lo].timestamp <= tAbs < samples[hi].timestamp，收拢到相邻两点
-        // （重复时间戳时 lo 落在同刻的最后一个点上，span 必为正）
-        var lo = 0
-        var hi = samples.count - 1
-        while hi - lo > 1 {
-            let mid = (lo + hi) / 2
-            if samples[mid].timestamp <= tAbs { lo = mid } else { hi = mid }
-        }
-        let a = samples[lo], b = samples[hi]
-        let span = b.timestamp - a.timestamp
-        let f: Float = span > 0 ? Float((tAbs - a.timestamp) / span) : 0
-        return a.position + (b.position - a.position) * f
-    }
-
-    private func sphere(radius: CGFloat, color: UIColor) -> SCNSphere {
-        let s = SCNSphere(radius: radius)
-        s.firstMaterial?.diffuse.contents = color
-        s.firstMaterial?.lightingModel = .constant
-        return s
     }
 }
 
@@ -697,7 +471,7 @@ func sceneFitDistance(minP: SIMD3<Float>, maxP: SIMD3<Float>) -> Float {
     return radius / tan(Float.pi / 6) * 1.15
 }
 
-// MARK: - 自动地图回放（2026-12-14）
+// MARK: - 分层渐进回放（2026-12-14 自动地图，2026-12-22 合并三维轨迹）
 //
 // 原创的经典 ARPG 式「自动地图」看法（第三版配色，2026-12-14 用户
 // 嫌第二版彩色搭配太丑、点名黑白或渐变后重做）：等角/菱形投影不变，
@@ -753,6 +527,17 @@ private enum AutoMapStyle {
     static let gradientWashOpacity = 0.08
     static let lightOpacity = 0.16
     static let pathBands = 7
+    // 以下为 2026-12-22 分层渐进新增，不在 automap_style.py 镜像内：
+    // 高度在屏幕上的投影系数（相对地图 scale；1.0 是真轴测，
+    // 0.85 让相邻层错得开又不把整栋拉太高）
+    static let heightFactor = 0.85
+    /// 等高线框的克制青（原三维轨迹等高线同色系，压暗不抢墙线）
+    static let contourRGB = (80, 200, 220)
+    /// 三维轨迹按每 1 米高度档着色（原三维轨迹同口径，蓝→紫循环）
+    static let bandRGBs: [(Int, Int, Int)] = [
+        (60, 120, 255), (60, 200, 220), (70, 210, 110), (240, 220, 80),
+        (245, 150, 60), (240, 80, 70), (180, 110, 240),
+    ]
 
     static let backgroundRGB = (4, 4, 5)
     static let panelRGB = (13, 14, 16)
@@ -876,6 +661,15 @@ private struct AutoMapData {
     /// 全轨迹手机高度范围（建图时算一次；右侧逐米标尺逐帧不遍历轨迹）
     let minY: Float
     let maxY: Float
+    /// 全部层包围盒并集（分层全图/等高线框用，建图时算一次）
+    let minX: Float
+    let minZ: Float
+    let maxX: Float
+    let maxZ: Float
+    /// 每个采样点为止到过的最低/最高手机高度（等高线只亮已到达的；
+    /// 建图时算一次，回放二分查，不逐帧扫轨迹）
+    let prefixMinY: [Float]
+    let prefixMaxY: [Float]
     /// 降级说明（无点云/对不齐/没切出墙/楼层没认出），正常为 nil
     let note: String?
 
@@ -906,6 +700,20 @@ private struct AutoMapData {
         let f: Float = span > 0 ? Float((t - a.t) / span) : 0
         return AutoMapPose(t: t, x: a.x + (b.x - a.x) * f,
                            y: a.y + (b.y - a.y) * f, z: a.z + (b.z - a.z) * f)
+    }
+
+    /// 回放时刻为止到过的高度区间（等高线到达判定）
+    func heightReached(at time: TimeInterval) -> (lo: Float, hi: Float) {
+        guard let first = poses.first else { return (0, 0) }
+        if time <= first.t { return (first.y, first.y) }
+        var lo = 0
+        var hi = poses.count - 1
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2
+            if poses[mid].t <= time { lo = mid } else { hi = mid }
+        }
+        let idx = poses[hi].t <= time ? hi : lo
+        return (prefixMinY[idx], prefixMaxY[idx])
     }
 
     /// 水平行进方向（轨迹差分，不是相机朝向；窗口逐步放大到有位移为止）
@@ -1022,13 +830,54 @@ private enum AutoMapBuilder {
         }
         if Task.isCancelled { return nil }
 
-        let (centres, recognised) = detectFloors(poses)
+        let (detected, recognised) = detectFloors(poses)
+        var centres = detected
         let ys = poses.map { $0.y }
+        let path = decimatePath(poses)
+        // 分层补带（2026-12-22，7 层真档实证）：爬楼不停留时平台认层
+        // 只认出底部两层（中心 +0.78/+3.18 米），上面五层的墙体进不了
+        // 任何一页、回放就像平面原地转圈。已认出至少两层（层距可信）
+        // 且轨迹在认出范围外还真走了一大截时，按层距向外补虚拟层，
+        // 每补一层都要那一带真走过（路程/停留达标），不凭空造层；
+        // 一层都没认准（整幅）不补，漂移档不会被切成假楼层。
+        if recognised, centres.count >= 2 {
+            let diffs = zip(centres, centres.dropFirst()).map { $1 - $0 }.sorted()
+            let spacing = min(max(median(diffs), 2.0), 3.6)
+            func bandHasWalk(_ lo: Float, _ hi: Float) -> Bool {
+                var length: Float = 0
+                var time: TimeInterval = 0
+                for (a, b) in zip(path, path.dropFirst()) where !isBreak(a, b) {
+                    let mid = (a.y + b.y) / 2
+                    if mid >= lo, mid < hi {
+                        length += hypot(b.x - a.x, b.z - a.z)
+                        time += b.t - a.t
+                    }
+                }
+                return length >= minPlateauPath || time >= minDwellLong
+            }
+            var supplemented = false
+            while let top = centres.last, ys.max()! - top > 1.8,
+                  centres.count < maxFloors {
+                let c = top + spacing
+                guard bandHasWalk(top + spacing / 2, c + spacing / 2) else { break }
+                centres.append(min(c, ys.max()! - 0.3))
+                supplemented = true
+            }
+            while let bottom = centres.first, bottom - ys.min()! > 1.8,
+                  centres.count < maxFloors {
+                let c = bottom - spacing
+                guard bandHasWalk(c - spacing / 2, bottom - spacing / 2) else { break }
+                centres.insert(max(c, ys.min()! + 0.3), at: 0)
+                supplemented = true
+            }
+            if supplemented, note == nil {
+                note = "有楼层没认准平台，按约 \(String(format: "%.1f", Double(spacing))) 米高度分层"
+            }
+        }
         let whole = centres.count == 1 && !recognised
         if whole, note == nil {
             note = "楼层没认准，先整幅显示（不乱切层）"
         }
-        let path = decimatePath(poses)
         // 轨迹包围盒外 6 米以上的点整批丢：房间档激光雷达最远 5 米，
         // 更远的多半是跟踪出错的飞点簇，还会把地图比例撑爆
         let minPX = poses.map { $0.x }.min()! - cloudMargin
@@ -1124,10 +973,28 @@ private enum AutoMapBuilder {
             endRevealT = p.t
             break
         }
+        var prefixMinY: [Float] = []
+        var prefixMaxY: [Float] = []
+        prefixMinY.reserveCapacity(poses.count)
+        prefixMaxY.reserveCapacity(poses.count)
+        var runLo = poses[0].y
+        var runHi = poses[0].y
+        for p in poses {
+            runLo = min(runLo, p.y)
+            runHi = max(runHi, p.y)
+            prefixMinY.append(runLo)
+            prefixMaxY.append(runHi)
+        }
         return AutoMapData(pages: pages, markers: markers, poses: poses,
                            duration: poses.last!.t - poses.first!.t,
                            endRevealT: endRevealT,
-                           minY: ys.min()!, maxY: ys.max()!, note: note)
+                           minY: ys.min()!, maxY: ys.max()!,
+                           minX: pages.map { $0.minX }.min()!,
+                           minZ: pages.map { $0.minZ }.min()!,
+                           maxX: pages.map { $0.maxX }.max()!,
+                           maxZ: pages.map { $0.maxZ }.max()!,
+                           prefixMinY: prefixMinY, prefixMaxY: prefixMaxY,
+                           note: note)
     }
 
     private static func nearest(_ centres: [Float], _ y: Float) -> Int {
@@ -1496,20 +1363,19 @@ private enum AutoMapBuilder {
     }
 }
 
-/// 自动地图页：信息行（层/高度/时间 + 选层/跟随/复位）+ 地图画布 +
-/// 口径小字。每帧成本见本节开头：裁剪揭示 + 预渲染等角图 + 抽稀点线。
+/// 分层渐进页：信息行（层/高度/时间 + 选层/复位）+ 分层画布 +
+/// 口径小字。每帧成本见 draw 注释：裁剪揭示 + 预渲染等角图 + 抽稀点线。
 private struct AutoMapReplayView: View {
     @ObservedObject var loader: AutoMapLoader
     let playTime: TimeInterval
     /// 视频离线渲染时只留地图和信息行，不把按钮/风格选择器录进去
     private let exportMode: Bool
-    /// nil = 跟着回放位置换层；有值 = 手动钉在某层看
+    /// nil = 相机跟着回放高度走；有值 = 手动钉住某层看（其余层仍叠放）
     @State private var manualPage: Int?
     @State private var zoom: CGFloat = 1
     @State private var zoomStart: CGFloat?
     @State private var pan: CGSize = .zero
     @State private var panStart: CGSize?
-    @State private var follow = false
     /// 默认渐变（距离衰减更有层次）；黑白是干净硬边的另一档
     @State private var look: AutoMapLook
     @StateObject private var videoExporter = AutoMapVideoExporter()
@@ -1527,15 +1393,15 @@ private struct AutoMapReplayView: View {
             map(data)
         } else if loader.failed {
             VStack(spacing: 10) {
-                Text("自动地图没建出来").foregroundColor(AutoMapStyle.text)
-                Text("轨迹数据不够或坐标有坏数；切「三维轨迹」还能照常回放")
+                Text("分层地图没建出来").foregroundColor(AutoMapStyle.text)
+                Text("轨迹数据不够或坐标有坏数；切「回环校正」还能看")
                     .font(.caption).foregroundColor(AutoMapStyle.dim)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             VStack(spacing: 12) {
                 ProgressView().tint(AutoMapStyle.divider)
-                Text("正在绘制自动地图…")
+                Text("正在绘制分层地图…")
                     .font(.system(.subheadline, design: .serif))
                     .foregroundColor(AutoMapStyle.text)
                 Text("点云只在进页时算一次，几十万点要等一小会儿")
@@ -1574,15 +1440,9 @@ private struct AutoMapReplayView: View {
                         Label("选层", systemImage: "list.bullet").font(.caption)
                     }
                 }
-                if !exportMode { Button {
-                    follow.toggle()
-                    if follow { zoom = max(zoom, 2.2); pan = .zero }
-                } label: {
-                    Label("跟随", systemImage: follow ? "location.fill" : "location")
+                if !exportMode {
+                    Button("复位") { zoom = 1; pan = .zero; manualPage = nil }
                         .font(.caption)
-                }
-                Button("复位") { zoom = 1; pan = .zero; follow = false }
-                    .font(.caption)
                 }
             }
             .foregroundColor(AutoMapStyle.text)
@@ -1608,7 +1468,7 @@ private struct AutoMapReplayView: View {
                 }
             }
             .gesture(dragGesture.simultaneously(with: magnifyGesture))
-            .onTapGesture(count: 2) { zoom = 1; pan = .zero; follow = false }
+            .onTapGesture(count: 2) { zoom = 1; pan = .zero; manualPage = nil }
             Text(noteText(data, page: page))
                 .font(.caption2)
                 .foregroundColor(AutoMapStyle.dim)
@@ -1629,13 +1489,10 @@ private struct AutoMapReplayView: View {
         } message: {
             Text(videoExporter.errorText ?? "")
         }
-        // 换层时平移归零（每层包围盒不同，旧平移多半把图拖出画面）；
-        // 缩放保留，爬楼回放不会一换层就跳回全图
-        .onChange(of: pageIndex) { _, _ in pan = .zero }
     }
 
     /// 视频导出行：规格和倍速点之前就写清；导出中给进度和取消。
-    /// 视频固定全图、跟着回放换层、沿用当前黑白/渐变风格，
+    /// 视频跟着高度分层展开、结尾拉远全图、沿用当前黑白/渐变风格，
     /// 不带手动缩放/平移/钉层（免得导出来只剩一角）。
     @ViewBuilder
     private func videoExportRow(_ data: AutoMapData) -> some View {
@@ -1678,7 +1535,7 @@ private struct AutoMapReplayView: View {
 
     private func floorText(_ data: AutoMapData, pageIndex: Int, onStairs: Bool) -> String {
         if data.pages.count == 1 {
-            return data.pages[0].isWhole ? "整幅地图" : "自动地图"
+            return data.pages[0].isWhole ? "整幅地图" : "分层渐进"
         }
         var text = "相对第 \(pageIndex + 1) 层 / 共 \(data.pages.count) 层"
         if onStairs { text += " · 楼梯中" }
@@ -1690,7 +1547,7 @@ private struct AutoMapReplayView: View {
         var parts: [String] = []
         if let note = data.note { parts.append(note) }
         if page.wallCellCount > 0 { parts.append("灰阶线是点云切出的墙体轮廓") }
-        parts.append("等角投影；右侧标尺每 1 米（相对起点手机高度，长刻度是认出的楼层）；白十字是当前位置；黑色是回放还没走到，不是没扫到的检测")
+        parts.append("各层按真实高度叠放、走到哪层亮哪层；青框是每 1 米等高线（相对起点手机高度），右侧标尺同口径；彩线是三维轨迹按高度着色；白十字是当前位置；黑色是回放还没走到，不是没扫到的检测")
         if !exportMode { parts.append("双指缩放 · 拖动平移 · 双击复位") }
         return parts.joined(separator: " · ")
     }
@@ -1703,7 +1560,7 @@ private struct AutoMapReplayView: View {
     private var dragGesture: some Gesture {
         DragGesture(minimumDistance: 4)
             .onChanged { value in
-                if panStart == nil { panStart = pan; follow = false }
+                if panStart == nil { panStart = pan }
                 let base = panStart ?? .zero
                 pan = CGSize(width: base.width + value.translation.width,
                              height: base.height + value.translation.height)
@@ -1720,64 +1577,88 @@ private struct AutoMapReplayView: View {
             .onEnded { _ in zoomStart = nil }
     }
 
-    // MARK: 画布
+    // MARK: 画布（分层渐进，2026-12-22 合并三维轨迹）
 
+    /// 一张画布画全部层：每层预渲染地图按真实高度竖直错开叠放，
+    /// 回放走到哪层亮哪层（揭示仍是轨迹扫过的圆盘并集），没走到的层
+    /// 只露下一层淡框；三维轨迹线按真实高度投影、每 1 米一档着色；
+    /// 每 1 米等高线框只亮已到达的高度（下一米淡框当目标）；地面
+    /// 1 米网格在最低层。相机默认跟着当前高度走（爬楼时整栋往下沉、
+    /// 新层从上方展开），播到最后 8% 平滑拉远成全图分层；手动选层
+    /// 时钉住那层看。性能有界：轨迹段总数 ≤5000 只遍历一遍，离焦点
+    /// 超过两层的地图只画一遍不叠模糊，画布外的层整层跳过，
+    /// 绝不逐帧碰原始点云。
     private func draw(_ context: GraphicsContext, size: CGSize, data: AutoMapData,
                       pageIndex: Int, currentPage: Int, current: AutoMapPose) {
-        let page = data.pages[pageIndex]
-        let iso = AutoMapStyle.bounds(minX: page.minX, minZ: page.minZ,
-                                      maxX: page.maxX, maxZ: page.maxZ)
-        guard iso.width > 0, iso.height > 0 else { return }
+        let originY = data.poses[0].y
+        let focusPage = data.pages[pageIndex]
+        let globalIso = AutoMapStyle.bounds(minX: data.minX, minZ: data.minZ,
+                                            maxX: data.maxX, maxZ: data.maxZ)
+        let focusIso = AutoMapStyle.bounds(minX: focusPage.minX, minZ: focusPage.minZ,
+                                           maxX: focusPage.maxX, maxZ: focusPage.maxZ)
+        guard globalIso.width > 0, globalIso.height > 0,
+              focusIso.width > 0, focusIso.height > 0 else { return }
         // 右侧留 62 点给逐米高度标尺，地图不钻到标尺底下
         let mapWidth = max(size.width - 62, 80)
-        let scale = min((mapWidth - 16) / iso.width,
-                        (size.height - 20) / iso.height) * zoom
-        // 等角/菱形投影（见 AutoMapStyle.project）：俯视转 45°、纵向
-        // 压一半。ARKit 默认重力对齐、朝向是会话起始方向，不是真北，
-        // 所以不画指北针冒充；比例尺画成沿地图轴的斜段，横条会撒谎。
-        let centreWorld = follow && currentPage == pageIndex
-            ? (x: current.x, z: current.z)
-            : (x: (page.minX + page.maxX) / 2, z: (page.minZ + page.maxZ) / 2)
-        let centreIso = AutoMapStyle.project(x: centreWorld.x, z: centreWorld.z)
-        let screenCentre = CGPoint(x: mapWidth / 2 + (follow ? 0 : pan.width),
-                                   y: size.height / 2 + (follow ? 0 : pan.height))
-        let toScreen: (Float, Float) -> CGPoint = { x, z in
+        let heightFactor = CGFloat(AutoMapStyle.heightFactor)
+        // 单层尺度留出上下各一层的错位空间；全图尺度装下整栋高度
+        let layerScale = min((mapWidth - 16) / max(focusIso.width, 1),
+                             (size.height - 20) / max(focusIso.height + 5.2 * heightFactor, 1))
+        let stackScale = min((mapWidth - 16) / globalIso.width,
+                             (size.height - 20) / max(globalIso.height
+                                 + CGFloat(data.maxY - data.minY) * heightFactor, 1))
+        var endBlend: CGFloat = 0
+        if manualPage == nil, data.duration > 0 {
+            let s = min(max((playTime / data.duration - 0.92) / 0.08, 0), 1)
+            endBlend = CGFloat(s * s * (3 - 2 * s))
+        }
+        let scale = (layerScale + (stackScale - layerScale) * endBlend) * zoom
+        let midY = (data.minY + data.maxY) / 2
+        let focusY = manualPage != nil ? focusPage.centerY
+            : current.y + (midY - current.y) * Float(endBlend)
+        let centreX = manualPage != nil ? (focusPage.minX + focusPage.maxX) / 2
+            : current.x + ((data.minX + data.maxX) / 2 - current.x) * Float(endBlend)
+        let centreZ = manualPage != nil ? (focusPage.minZ + focusPage.maxZ) / 2
+            : current.z + ((data.minZ + data.maxZ) / 2 - current.z) * Float(endBlend)
+        let centreIso = AutoMapStyle.project(x: centreX, z: centreZ)
+        let screenCentre = CGPoint(x: mapWidth / 2 + pan.width,
+                                   y: size.height / 2 + pan.height)
+        // 等角/菱形投影 + 高度竖直错位。ARKit 朝向是会话起始方向，
+        // 不是真北，所以不画指北针冒充；比例尺沿地图轴画斜段。
+        let toScreen: (Float, Float, Float) -> CGPoint = { x, y, z in
             let p = AutoMapStyle.project(x: x, z: z)
             return CGPoint(x: screenCentre.x + (p.x - centreIso.x) * scale,
-                           y: screenCentre.y + (p.y - centreIso.y) * scale)
+                           y: screenCentre.y + (p.y - centreIso.y) * scale
+                               - CGFloat(y - focusY) * heightFactor * scale)
         }
-        let mapRect = CGRect(
-            x: screenCentre.x + (iso.minX - centreIso.x) * scale,
-            y: screenCentre.y + (iso.minY - centreIso.y) * scale,
-            width: iso.width * scale, height: iso.height * scale)
-        let pieces = walkedPieces(page)
-        let walked = path(pieces, toScreen: toScreen)
-
-        // 已探索：走过的轨迹扫出的圆盘并集作裁剪，裁剪外保持纯黑。
-        // 世界里的圆在等角下是宽 2r、高 r 的椭圆，所以先把路径纵向
-        // 拉回未压扁坐标、按真实半径描粗线、再压回去，揭示半径不掺假。
-        // 当前层再并上当前位置的椭圆，刚进页脚下也亮一块。
-        let stretch = CGAffineTransform(a: 1, b: 0, c: 0, d: 2,
-                                        tx: 0, ty: -screenCentre.y)
-        let squash = CGAffineTransform(a: 1, b: 0, c: 0, d: 0.5,
-                                       tx: 0, ty: screenCentre.y * 0.5)
-        func revealPath(_ radius: Double) -> Path {
-            var out = walked.applying(stretch).strokedPath(StrokeStyle(
-                lineWidth: CGFloat(radius * 2) * scale,
-                lineCap: .round, lineJoin: .round)).applying(squash)
-            if currentPage == pageIndex {
-                out.addPath(ellipse(centre: toScreen(current.x, current.z),
-                                    radius: CGFloat(radius) * scale))
-            }
+        func sheetCorners(_ page: AutoMapPage) -> [CGPoint] {
+            [toScreen(page.minX, page.centerY, page.minZ),
+             toScreen(page.maxX, page.centerY, page.minZ),
+             toScreen(page.maxX, page.centerY, page.maxZ),
+             toScreen(page.minX, page.centerY, page.maxZ)]
+        }
+        func sheetPath(_ corners: [CGPoint]) -> Path {
+            var out = Path()
+            out.move(to: corners[0])
+            for p in corners.dropFirst() { out.addLine(to: p) }
+            out.closeSubpath()
             return out
+        }
+        func sheetRect(_ page: AutoMapPage) -> CGRect {
+            let iso = AutoMapStyle.bounds(minX: page.minX, minZ: page.minZ,
+                                          maxX: page.maxX, maxZ: page.maxZ)
+            return CGRect(
+                x: screenCentre.x + (iso.minX - centreIso.x) * scale,
+                y: screenCentre.y + (iso.minY - centreIso.y) * scale
+                    - CGFloat(page.centerY - focusY) * heightFactor * scale,
+                width: iso.width * scale, height: iso.height * scale)
         }
         func blurPoints(_ metres: Double) -> CGFloat {
             min(max(CGFloat(metres) * scale, 5), 26)
         }
-        // 同一张中性灰预渲染图画两种风格：黑白是硬裁剪；渐变把裁剪
-        // 掩模先模糊再叠层，墙线本身不糊，只有明暗随距离衰减。
-        func drawMap(_ image: UIImage, mask: Path, opacity: Double,
-                     blur: CGFloat?) {
+        // 同一张中性灰预渲染图画两种风格：黑白硬裁剪；渐变掩模模糊叠层
+        func drawMap(_ image: UIImage, mask: Path, rect: CGRect,
+                     opacity: Double, blur: CGFloat?) {
             context.drawLayer { layer in
                 var c = layer
                 if let blur = blur {
@@ -1789,39 +1670,163 @@ private struct AutoMapReplayView: View {
                     c.clip(to: mask)
                 }
                 c.opacity = opacity
-                c.draw(Image(uiImage: image).interpolation(.low), in: mapRect)
-            }
-        }
-        let reveal = revealPath(Double(AutoMapBuilder.revealRadius))
-        if let image = page.mapImage {
-            if look == .mono {
-                drawMap(image, mask: reveal,
-                        opacity: AutoMapStyle.monoOpacity, blur: nil)
-            } else {
-                // 外圈压暗、边缘化开；轨迹近处再叠一层提亮；最后罩一层
-                // 很淡的白色柔光抬地面。结果是离路线越远越沉进黑里，
-                // 不是硬邦邦一刀切，也不是彩色发光。
-                drawMap(image, mask: reveal,
-                        opacity: AutoMapStyle.gradientOuterOpacity,
-                        blur: blurPoints(AutoMapStyle.gradientEdgeBlurMetres))
-                drawMap(image, mask: revealPath(AutoMapStyle.gradientInnerRadius),
-                        opacity: AutoMapStyle.gradientInnerOpacity,
-                        blur: blurPoints(AutoMapStyle.gradientInnerBlurMetres))
-                context.drawLayer { layer in
-                    var c = layer
-                    c.addFilter(.blur(
-                        radius: blurPoints(AutoMapStyle.gradientWashBlurMetres)))
-                    c.fill(revealPath(AutoMapStyle.gradientWashRadius),
-                           with: .color(AutoMapStyle.color(
-                            AutoMapStyle.lightRGB,
-                            opacity: AutoMapStyle.gradientWashOpacity)))
-                }
+                c.draw(Image(uiImage: image).interpolation(.low), in: rect)
             }
         }
 
-        // 当前位置白色柔光只给渐变；黑白保持平坦，靠白十字定位
-        if look == .gradient, currentPage == pageIndex {
-            let centre = toScreen(current.x, current.z)
+        // 地面 1 米网格（原三维轨迹同口径，画在最低整数米高度；
+        // 范围过大步长自动放大，线数有界）
+        let gridBounds = endBlend < 0.5
+            ? (data.pages[0].minX, data.pages[0].minZ,
+               data.pages[0].maxX, data.pages[0].maxZ)
+            : (data.minX, data.minZ, data.maxX, data.maxZ)
+        var gridStep: Float = 1
+        while max(gridBounds.2 - gridBounds.0,
+                  gridBounds.3 - gridBounds.1) / gridStep > 40 { gridStep *= 2 }
+        var grid = Path()
+        var gx = floor(gridBounds.0 / gridStep) * gridStep
+        while gx <= gridBounds.2 + 0.001 {
+            grid.move(to: toScreen(gx, floor(data.minY), gridBounds.1))
+            grid.addLine(to: toScreen(gx, floor(data.minY), gridBounds.3))
+            gx += gridStep
+        }
+        var gz = floor(gridBounds.1 / gridStep) * gridStep
+        while gz <= gridBounds.3 + 0.001 {
+            grid.move(to: toScreen(gridBounds.0, floor(data.minY), gz))
+            grid.addLine(to: toScreen(gridBounds.2, floor(data.minY), gz))
+            gz += gridStep
+        }
+        context.stroke(grid, with: .color(AutoMapStyle.divider.opacity(0.35)),
+                       lineWidth: 1)
+
+        // 每 1 米等高线框（相对起点手机高度，原三维轨迹口径不变）：
+        // 已到达的亮、下一米淡框、更远的不画（黑的才是没走到）；
+        // 框的范围随结尾拉远从焦点层平滑扩到全图，不跳变
+        let reached = data.heightReached(at: playTime)
+        let contourMinX = focusPage.minX + (data.minX - focusPage.minX) * Float(endBlend)
+        let contourMinZ = focusPage.minZ + (data.minZ - focusPage.minZ) * Float(endBlend)
+        let contourMaxX = focusPage.maxX + (data.maxX - focusPage.maxX) * Float(endBlend)
+        let contourMaxZ = focusPage.maxZ + (data.maxZ - focusPage.maxZ) * Float(endBlend)
+        let metreRange = Double(data.maxY - data.minY)
+        let contourLabelStep = metreRange <= 8 ? 1 : 2
+        var metre = Int(ceil(Double(data.minY - originY)))
+        let topMetre = Int(floor(Double(data.maxY - originY)))
+        while metre <= topMetre {
+            let y = originY + Float(metre)
+            let isReached = y <= reached.hi + 0.01 && y >= reached.lo - 0.01
+            let isNext = (y > reached.hi && y <= reached.hi + 1.01)
+                || (y < reached.lo && y >= reached.lo - 1.01)
+            if isReached || isNext {
+                let corners = [toScreen(contourMinX, y, contourMinZ),
+                               toScreen(contourMaxX, y, contourMinZ),
+                               toScreen(contourMaxX, y, contourMaxZ),
+                               toScreen(contourMinX, y, contourMaxZ)]
+                context.stroke(sheetPath(corners),
+                               with: .color(AutoMapStyle.color(
+                                   AutoMapStyle.contourRGB,
+                                   opacity: isReached ? 0.38 : 0.12)),
+                               lineWidth: 1)
+                if metre % contourLabelStep == 0 {
+                    label(context, metre == 0 ? "0m" : String(format: "%+dm", metre),
+                          at: CGPoint(x: corners[1].x + 4, y: corners[1].y),
+                          color: AutoMapStyle.color(AutoMapStyle.contourRGB,
+                                                    opacity: isReached ? 0.85 : 0.4))
+                }
+            }
+            metre += 1
+        }
+
+        // 各层地图底到顶叠放揭示；已走轨迹段顺手收集给三维轨迹线
+        var allWalked: [AutoMapPiece] = []
+        let canvasRect = CGRect(origin: .zero, size: size)
+            .insetBy(dx: -90, dy: -90)
+        for idx in data.pages.indices {
+            let page = data.pages[idx]
+            let pieces = walkedPieces(page)
+            allWalked.append(contentsOf: pieces)
+            let corners = sheetCorners(page)
+            if pieces.isEmpty, idx != currentPage {
+                // 只露相邻未展开层的淡框当目标，更远的层保持黑（没走到）；
+                // 当前层在 t=0 段为空也要画（靠当前位置揭示圆盘亮脚下）
+                if abs(idx - pageIndex) == 1 || idx == pageIndex {
+                    context.stroke(sheetPath(corners),
+                                   with: .color(AutoMapStyle.dim.opacity(0.45)),
+                                   style: StrokeStyle(lineWidth: 1, dash: [5, 5]))
+                    label(context, "第\(idx + 1)层未展开",
+                          at: CGPoint(x: corners[3].x + 4, y: corners[3].y + 10),
+                          color: AutoMapStyle.dim.opacity(0.8))
+                }
+                continue
+            }
+            let dim = idx == pageIndex ? 1.0
+                : max(0.42, 0.80 - 0.13 * Double(abs(idx - pageIndex)))
+            let rect = sheetRect(page)
+            if rect.intersects(canvasRect), let image = page.mapImage {
+                // 揭示圆盘在本层平面上：路径先纵向拉回未压扁坐标按
+                // 真实半径描粗线再压回去，半径不掺假（同旧自动地图）
+                let layerCentreY = screenCentre.y
+                    - CGFloat(page.centerY - focusY) * heightFactor * scale
+                let stretch = CGAffineTransform(a: 1, b: 0, c: 0, d: 2,
+                                                tx: 0, ty: -layerCentreY)
+                let squash = CGAffineTransform(a: 1, b: 0, c: 0, d: 0.5,
+                                               tx: 0, ty: layerCentreY * 0.5)
+                let walked = path(pieces) { x, z in
+                    toScreen(x, page.centerY, z)
+                }
+                func revealPath(_ radius: Double) -> Path {
+                    var out = walked.applying(stretch).strokedPath(StrokeStyle(
+                        lineWidth: CGFloat(radius * 2) * scale,
+                        lineCap: .round, lineJoin: .round)).applying(squash)
+                    if idx == currentPage {
+                        out.addPath(ellipse(
+                            centre: toScreen(current.x, page.centerY, current.z),
+                            radius: CGFloat(radius) * scale))
+                    }
+                    return out
+                }
+                let reveal = revealPath(Double(AutoMapBuilder.revealRadius))
+                if look == .mono || abs(idx - pageIndex) > 2 {
+                    // 远层只画一遍：模糊叠层留给焦点附近，帧成本有界
+                    drawMap(image, mask: reveal, rect: rect,
+                            opacity: (look == .mono
+                                ? AutoMapStyle.monoOpacity
+                                : AutoMapStyle.gradientOuterOpacity) * dim,
+                            blur: nil)
+                } else {
+                    drawMap(image, mask: reveal, rect: rect,
+                            opacity: AutoMapStyle.gradientOuterOpacity * dim,
+                            blur: blurPoints(AutoMapStyle.gradientEdgeBlurMetres))
+                    drawMap(image,
+                            mask: revealPath(AutoMapStyle.gradientInnerRadius),
+                            rect: rect,
+                            opacity: AutoMapStyle.gradientInnerOpacity * dim,
+                            blur: blurPoints(AutoMapStyle.gradientInnerBlurMetres))
+                    context.drawLayer { layer in
+                        var c = layer
+                        c.addFilter(.blur(radius: blurPoints(
+                            AutoMapStyle.gradientWashBlurMetres)))
+                        c.fill(revealPath(AutoMapStyle.gradientWashRadius),
+                               with: .color(AutoMapStyle.color(
+                                   AutoMapStyle.lightRGB,
+                                   opacity: AutoMapStyle.gradientWashOpacity * dim)))
+                    }
+                }
+            }
+            // 层板边框 + 层名（焦点层最亮，往下逐层压暗）
+            context.stroke(sheetPath(corners),
+                           with: .color(AutoMapStyle.text.opacity(
+                               idx == pageIndex ? 0.75 : 0.35 * dim)),
+                           lineWidth: idx == pageIndex ? 1.6 : 1)
+            label(context,
+                  "第\(idx + 1)层 \(String(format: "%+.1f", Double(page.centerY - originY)))m",
+                  at: CGPoint(x: corners[3].x + 4, y: corners[3].y + 10),
+                  color: AutoMapStyle.text.opacity(dim))
+        }
+
+        // 当前位置白色柔光只给渐变，落在当前层平面上
+        if look == .gradient {
+            let centre = toScreen(current.x, data.pages[currentPage].centerY,
+                                  current.z)
             let radius = CGFloat(AutoMapBuilder.lightRadius) * scale
             context.fill(ellipse(centre: centre, radius: radius),
                          with: .radialGradient(
@@ -1833,55 +1838,53 @@ private struct AutoMapReplayView: View {
                             center: centre, startRadius: 0, endRadius: radius * 0.85))
         }
 
-        // 已走路线只画走过的。黑白：中灰点线；渐变：按回放进度分档，
-        // 起点深灰、越接近当前位置越接近冷白（档数有界，不逐段描）
-        context.stroke(walked, with: .color(AutoMapStyle.pathShadow),
-                       style: StrokeStyle(lineWidth: 1.2, lineCap: .round,
+        // 三维轨迹线：已走部分按真实高度投影、每 1 米一档着色
+        // （原三维轨迹口径）；没走到的不画，不提前剧透整条路线
+        context.stroke(path3D(allWalked, toScreen: toScreen),
+                       with: .color(AutoMapStyle.pathShadow.opacity(0.65)),
+                       style: StrokeStyle(lineWidth: 3.6, lineCap: .round,
                                           lineJoin: .round))
-        if look == .mono {
-            context.stroke(walked, with: .color(AutoMapStyle.path),
+        var bands: [Int: [AutoMapPiece]] = [:]
+        for piece in allWalked {
+            let band = Int(floor(Double((piece.a.y + piece.b.y) / 2 - originY)))
+            bands[band, default: []].append(piece)
+        }
+        for (band, subset) in bands {
+            let palette = AutoMapStyle.bandRGBs
+            let rgb = palette[((band % palette.count) + palette.count) % palette.count]
+            context.stroke(path3D(subset, toScreen: toScreen),
+                           with: .color(AutoMapStyle.color(rgb)),
                            style: StrokeStyle(lineWidth: 2.4, lineCap: .round,
-                                              lineJoin: .round, dash: [0.1, 6.5]))
-        } else {
-            let bands = AutoMapStyle.pathBands
-            let span = max(playTime, 0.01)
-            for band in 0..<bands {
-                let lo = Double(band) / Double(bands)
-                let hi = Double(band + 1) / Double(bands)
-                let subset = pieces.filter {
-                    let f = $0.b.t / span
-                    return f >= lo && (band == bands - 1 ? f <= hi + 0.001 : f < hi)
-                }
-                guard !subset.isEmpty else { continue }
-                let rgb = AutoMapStyle.mix(
-                    AutoMapStyle.pathDarkRGB, AutoMapStyle.pathBrightRGB,
-                    (Double(band) + 0.5) / Double(bands))
-                context.stroke(path(subset, toScreen: toScreen),
-                               with: .color(AutoMapStyle.color(rgb)),
-                               style: StrokeStyle(lineWidth: 2.4, lineCap: .round,
-                                                  lineJoin: .round,
-                                                  dash: [0.1, 6.5]))
-            }
+                                              lineJoin: .round))
         }
 
         for marker in data.markers
-        where (marker.pair == pageIndex || marker.pair + 1 == pageIndex)
-            && playTime >= marker.t {
-            stairs(context, at: toScreen(marker.x, marker.z),
+        where playTime >= marker.t
+            && abs(marker.pair - pageIndex) <= 2 {
+            let y = (data.pages[marker.pair].centerY
+                + data.pages[marker.pair + 1].centerY) / 2
+            stairs(context, at: toScreen(marker.x, y, marker.z),
                    text: marker.up ? "上楼" : "下楼")
         }
-        if data.nearestPage(y: data.poses[0].y) == pageIndex {
-            endpoint(context, at: toScreen(data.poses[0].x, data.poses[0].z),
-                     text: "起", color: AutoMapStyle.color(AutoMapStyle.startRGB))
-        }
-        if playTime >= data.endRevealT,
-           data.nearestPage(y: data.poses.last!.y) == pageIndex {
-            endpoint(context, at: toScreen(data.poses.last!.x, data.poses.last!.z),
+        endpoint(context,
+                 at: toScreen(data.poses[0].x, data.poses[0].y, data.poses[0].z),
+                 text: "起", color: AutoMapStyle.color(AutoMapStyle.startRGB))
+        if playTime >= data.endRevealT {
+            endpoint(context,
+                     at: toScreen(data.poses.last!.x, data.poses.last!.y,
+                                  data.poses.last!.z),
                      text: "终", color: AutoMapStyle.color(AutoMapStyle.endRGB))
         }
-        if currentPage == pageIndex {
-            player(context, data: data, at: toScreen(current.x, current.z))
-        }
+        // 当前位置垂线落到当前层平面，高度一眼对得上层板
+        var drop = Path()
+        drop.move(to: toScreen(current.x, current.y, current.z))
+        drop.addLine(to: toScreen(current.x,
+                                  data.pages[currentPage].centerY, current.z))
+        context.stroke(drop, with: .color(AutoMapStyle.player.opacity(0.5)),
+                       lineWidth: 1)
+        player(context, data: data,
+               at: toScreen(current.x, current.y, current.z),
+               toScreen: toScreen)
         scaleBar(context, size: size, scale: scale)
         heightRuler(context, size: size, data: data, current: current)
     }
@@ -1919,6 +1922,25 @@ private struct AutoMapReplayView: View {
             } else {
                 out.move(to: toScreen(piece.a.x, piece.a.z))
                 out.addLine(to: toScreen(piece.b.x, piece.b.z))
+            }
+            previous = piece.b
+        }
+        return out
+    }
+
+    /// 三维轨迹段连成路径（端点用真实高度投影；接得上连着画，
+    /// 跳变/分档边界处抬笔）
+    private func path3D(_ pieces: [AutoMapPiece],
+                        toScreen: (Float, Float, Float) -> CGPoint) -> Path {
+        var out = Path()
+        var previous: AutoMapPose?
+        for piece in pieces {
+            if let p = previous, p.t == piece.a.t,
+               p.x == piece.a.x, p.y == piece.a.y, p.z == piece.a.z {
+                out.addLine(to: toScreen(piece.b.x, piece.b.y, piece.b.z))
+            } else {
+                out.move(to: toScreen(piece.a.x, piece.a.y, piece.a.z))
+                out.addLine(to: toScreen(piece.b.x, piece.b.y, piece.b.z))
             }
             previous = piece.b
         }
@@ -1977,31 +1999,43 @@ private struct AutoMapReplayView: View {
         label(context, text, at: CGPoint(x: p.x + 13, y: p.y), color: color)
     }
 
-    /// 当前位置：白十字（黑描边）+ 行进方向小箭头。方向先投影再
-    /// 归一化，箭头指的才是地图上真往哪走（方向算不出时只有十字）。
-    private func player(_ context: GraphicsContext, data: AutoMapData, at p: CGPoint) {
-        if let d = data.direction(at: playTime) {
-            let v = AutoMapStyle.project(x: d.x, z: d.y)
-            let n = hypot(v.x, v.y)
-            if n > 0.000001 {
-                let u = CGPoint(x: v.x / n, y: v.y / n)
-                let tip = CGPoint(x: p.x + u.x * 21, y: p.y + u.y * 21)
-                var arrow = Path()
-                arrow.move(to: p)
-                arrow.addLine(to: tip)
-                let angle = atan2(Double(u.y), Double(u.x))
-                for side in [2.75, -2.75] {
-                    arrow.move(to: tip)
-                    arrow.addLine(to: CGPoint(x: tip.x + CGFloat(cos(angle + side)) * 8,
-                                              y: tip.y + CGFloat(sin(angle + side)) * 8))
-                }
-                context.stroke(arrow, with: .color(Color(red: 0.02, green: 0.02, blue: 0.03)),
-                               style: StrokeStyle(lineWidth: 4, lineCap: .round,
-                                                  lineJoin: .round))
-                context.stroke(arrow, with: .color(AutoMapStyle.player),
-                               style: StrokeStyle(lineWidth: 2.2, lineCap: .round,
-                                                  lineJoin: .round))
+    /// 当前位置：白十字（黑描边）+ 行进方向小箭头。方向取轨迹
+    /// 前后一小段的三维位移再投影，爬楼时箭头在画面上真往上指；
+    /// 方向算不出时只有十字。
+    private func player(_ context: GraphicsContext, data: AutoMapData,
+                        at p: CGPoint,
+                        toScreen: (Float, Float, Float) -> CGPoint) {
+        var direction: CGPoint?
+        for window in [0.75, 1.5, 3.0, 6.0] as [TimeInterval] {
+            let a = data.pose(at: playTime - window)
+            let b = data.pose(at: playTime + window)
+            let pa = toScreen(a.x, a.y, a.z)
+            let pb = toScreen(b.x, b.y, b.z)
+            let d = CGPoint(x: pb.x - pa.x, y: pb.y - pa.y)
+            if hypot(d.x, d.y) >= 8 {
+                direction = d
+                break
             }
+        }
+        if let d = direction {
+            let n = hypot(d.x, d.y)
+            let u = CGPoint(x: d.x / n, y: d.y / n)
+            let tip = CGPoint(x: p.x + u.x * 21, y: p.y + u.y * 21)
+            var arrow = Path()
+            arrow.move(to: p)
+            arrow.addLine(to: tip)
+            let angle = atan2(Double(u.y), Double(u.x))
+            for side in [2.75, -2.75] {
+                arrow.move(to: tip)
+                arrow.addLine(to: CGPoint(x: tip.x + CGFloat(cos(angle + side)) * 8,
+                                          y: tip.y + CGFloat(sin(angle + side)) * 8))
+            }
+            context.stroke(arrow, with: .color(Color(red: 0.02, green: 0.02, blue: 0.03)),
+                           style: StrokeStyle(lineWidth: 4, lineCap: .round,
+                                              lineJoin: .round))
+            context.stroke(arrow, with: .color(AutoMapStyle.player),
+                           style: StrokeStyle(lineWidth: 2.2, lineCap: .round,
+                                              lineJoin: .round))
         }
         var cross = Path()
         cross.move(to: CGPoint(x: p.x - 9, y: p.y))
@@ -2016,13 +2050,10 @@ private struct AutoMapReplayView: View {
                      with: .color(AutoMapStyle.text))
     }
 
-    /// 右侧逐米高度标尺（2026-12-15 用户问等高线去哪了）。
-    /// 自动地图是逐层俯视的等角投影，高度已被压掉，在图里画
-    /// 「等高线」只能是假的；诚实做法是侧边标尺：每 1 米一刻度
-    /// （相对起点手机高度，同三维轨迹等高线口径），长刻度是认出的
-    /// 楼层中心，白三角是当前高度。两种风格共用同一组冷白/银灰，
-    /// 底衬半透明深色，黑白和渐变都看得清；地图区已让出这 62 点，
-    /// 不遮墙线和轨迹。三维轨迹原来的真等高线边框不动。
+    /// 右侧逐米高度标尺（2026-12-15 加；2026-12-22 起与画布里
+    /// 每 1 米等高线框同口径并存）：每 1 米一刻度（相对起点手机
+    /// 高度），长刻度是各层中心，白三角是当前高度。底衬半透明
+    /// 深色，黑白和渐变都看得清；地图区已让出这 62 点。
     private func heightRuler(_ context: GraphicsContext, size: CGSize,
                              data: AutoMapData, current: AutoMapPose) {
         let originY = data.poses[0].y
@@ -2108,7 +2139,7 @@ private struct AutoMapReplayView: View {
     }
 }
 
-/// 轨迹回放视频导出（2026-12-15 用户要求）：离线逐帧渲染自动地图，
+/// 轨迹回放视频导出（2026-12-15 用户要求）：离线逐帧渲染分层渐进，
 /// 不录屏、不要任何新权限。每帧复用建图时预渲染好的地图图和抽稀
 /// 轨迹段（ImageRenderer 画同一个 AutoMapReplayView），绝不逐帧碰
 /// 几十万原始点；帧数有硬上限（最长 24 秒动画 + 1 秒结尾停留，
