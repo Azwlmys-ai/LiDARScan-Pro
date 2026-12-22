@@ -420,6 +420,102 @@ enum Exporters {
         try data.write(to: url)
     }
 
+
+    // MARK: - 平面尺寸清单（2026-12-22 借 blender-anything 先量后建）
+    //
+    // 手机端轻量版 lidar-to-cad：只做轴对齐平面拟合——三轴各按 5cm
+    // 直方图找强峰（地面/天花/墙面多半落在峰上），峰位用峰带内点
+    // 加权平均，附支持点数和该平面上的展开范围。斜墙/圆柱认不出，
+    // 多房间多楼层时总长宽高是整团跨度不是一间房，清单里明说，
+    // 不冒充整屋 CAD。漂移会把平面峰抹宽，峰越宽越不可信。
+    static func exportRoomDimensions(meshStore: MeshStore) throws -> URL {
+        meshStore.waitForPendingDepthProcessing()
+        guard meshStore.hasDensePoints else {
+            throw exportError(60, "还没稠密点云，先开始扫描走一圈再导尺寸清单")
+        }
+        let pts = meshStore.cleanedDenseSnapshot(maxPoints: 300_000).vertices
+            .filter { $0.x.isFinite && $0.y.isFinite && $0.z.isFinite }
+        guard pts.count >= 500 else {
+            throw exportError(61, "点太少拟合不出平面，多扫一圈再导尺寸清单")
+        }
+        func percentile(_ values: [Float], _ p: Double) -> Float {
+            let s = values.sorted()
+            return s[min(s.count - 1, max(0, Int((p * Double(s.count - 1)).rounded())))]
+        }
+        func robustSpan(_ axis: (SIMD3<Float>) -> Float) -> (Float, Float) {
+            let vs = pts.map(axis)
+            return (percentile(vs, 0.005), percentile(vs, 0.995))
+        }
+        struct Plane { let pos: Float; let support: Int; let width: Float
+                       let loA: Float; let hiA: Float; let loB: Float; let hiB: Float }
+        func planes(axis: Int) -> [Plane] {
+            let bin: Float = 0.05
+            var hist: [Int: Int] = [:]
+            for p in pts { hist[Int(floor(p[axis] / bin)), default: 0] += 1 }
+            let minSupport = max(500, pts.count / 50)
+            var chosen: [Plane] = []
+            for (key, count) in hist.sorted(by: { $0.value > $1.value }) {
+                guard count >= minSupport, chosen.count < 8 else { break }
+                let centre = (Float(key) + 0.5) * bin
+                guard chosen.allSatisfy({ abs($0.pos - centre) > 0.3 }) else { continue }
+                let slab = pts.filter { abs($0[axis] - centre) <= 0.075 }
+                guard slab.count >= minSupport else { continue }
+                let pos = slab.reduce(Float(0)) { $0 + $1[axis] } / Float(slab.count)
+                let others = [0, 1, 2].filter { $0 != axis }
+                let a = slab.map { $0[others[0]] }, b = slab.map { $0[others[1]] }
+                let width = (percentile(slab.map { $0[axis] }, 0.9)
+                             - percentile(slab.map { $0[axis] }, 0.1))
+                chosen.append(Plane(pos: pos, support: slab.count, width: width,
+                                    loA: percentile(a, 0.01), hiA: percentile(a, 0.99),
+                                    loB: percentile(b, 0.01), hiB: percentile(b, 0.99)))
+            }
+            return chosen.sorted { $0.pos < $1.pos }
+        }
+        let xSpan = robustSpan { $0.x }, ySpan = robustSpan { $0.y }, zSpan = robustSpan { $0.z }
+        let yPlanes = planes(axis: 1), xPlanes = planes(axis: 0), zPlanes = planes(axis: 2)
+        func f(_ v: Float) -> String { String(format: "%.2f", Double(v)) }
+        var md = "# 平面尺寸清单\n\n"
+        md += "生成：扫一扫 Pro 手机端轴对齐平面拟合（5cm 直方图找峰），点数 \(pts.count)（抽稀后）。\n"
+        md += "口径：斜墙/圆柱认不出；多房间多楼层时总跨度不是一间房；漂移会把峰抹宽（峰宽列），宽峰尺寸只作参考。\n\n"
+        md += "## 总跨度（0.5%–99.5% 稳健范围）\n\n"
+        md += "- X：\(f(xSpan.0)) ~ \(f(xSpan.1)) 米，跨度 \(f(xSpan.1 - xSpan.0)) 米\n"
+        md += "- Y（高）：\(f(ySpan.0)) ~ \(f(ySpan.1)) 米，跨度 \(f(ySpan.1 - ySpan.0)) 米\n"
+        md += "- Z：\(f(zSpan.0)) ~ \(f(zSpan.1)) 米，跨度 \(f(zSpan.1 - zSpan.0)) 米\n\n"
+        if let floor = yPlanes.first,
+           let ceiling = yPlanes.last, ceiling.pos - floor.pos >= 1.8 {
+            md += "## 房间长宽高（最外侧强平面估算）\n\n"
+            md += "- 层高（地面峰 \(f(floor.pos)) → 天花峰 \(f(ceiling.pos))）：**\(f(ceiling.pos - floor.pos)) 米**\n"
+            if let a = xPlanes.first, let b = xPlanes.last, b.pos - a.pos >= 1 {
+                md += "- X 向墙距（\(f(a.pos)) → \(f(b.pos))）：**\(f(b.pos - a.pos)) 米**\n"
+            }
+            if let a = zPlanes.first, let b = zPlanes.last, b.pos - a.pos >= 1 {
+                md += "- Z 向墙距（\(f(a.pos)) → \(f(b.pos))）：**\(f(b.pos - a.pos)) 米**\n"
+            }
+            md += "\n"
+        }
+        func table(_ title: String, _ list: [Plane], _ axisName: String,
+                   _ aName: String, _ bName: String) {
+            md += "## \(title)\n\n"
+            if list.isEmpty { md += "没拟合出强平面。\n\n"; return }
+            md += "| \(axisName) 位置(米) | 支持点 | 峰宽(米) | \(aName) 展开 | \(bName) 展开 |\n"
+            md += "|---|---|---|---|---|\n"
+            for p in list {
+                md += "| \(f(p.pos)) | \(p.support) | \(f(p.width)) | \(f(p.loA))~\(f(p.hiA)) | \(f(p.loB))~\(f(p.hiB)) |\n"
+            }
+            md += "\n"
+        }
+        table("水平面（地面/天花/桌面）", yPlanes, "Y", "X", "Z")
+        table("X 向竖直面（墙）", xPlanes, "X", "Y", "Z")
+        table("Z 向竖直面（墙）", zPlanes, "Z", "X", "Y")
+        md += "坐标：ARKit 世界轴，+Y 竖直向上，单位米；原点为会话原点。\n"
+        let stamp = ISO8601DateFormatter().string(from: Date())
+            .replacingOccurrences(of: ":", with: "")
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("room-dimensions-\(stamp).md")
+        try md.write(to: url, atomically: true, encoding: .utf8)
+        return url
+    }
+
     // MARK: - CAD 数据包（2026-12-15，给电脑 lidar-to-cad 后处理）
     //
     // 手机不做一键整屋 CAD：lidar-to-cad 是电脑侧 Python/Agent 流程，

@@ -21,6 +21,9 @@ enum AppPreferences {
         static let miniMap = "settings.v1.miniMap"
         static let blueGrid = "settings.v1.blueGrid"
         static let demoSplit = "settings.v1.demoSplit"
+        static let confidenceColoring = "settings.v1.confidenceColoring"
+        static let calibrationKind = "settings.v1.calibrationKind"
+        static let calibrationValue = "settings.v1.calibrationValue"
         static let trajectorySampleInterval = "settings.v1.trajectorySampleInterval"
         static let trajectoryRecordOrientation = "settings.v1.trajectoryRecordOrientation"
         static let trajectoryExportFormat = "settings.v1.trajectoryExportFormat"
@@ -116,6 +119,25 @@ enum AppPreferences {
     static var demoSplit: Bool {
         get { bool(Key.demoSplit, default: false) }
         set { set(newValue, Key.demoSplit) }
+    }
+    /// 可信度着色（2026-12-22 借 blender-anything 实测/估算/猜测标注）：
+    /// 默认关，3D 稠密档按支持数/矛盾数/跟踪失效时段三档着色
+    static var confidenceColoring: Bool {
+        get { bool(Key.confidenceColoring, default: false) }
+        set { set(newValue, Key.confidenceColoring) }
+    }
+    /// 已知尺寸校准（2026-12-22）：kind 0 无 / 1 真层高 / 2 真墙长，
+    /// value 米。只存用户量好的一个数，不存扫描数据
+    static var calibration: (kind: Int, value: Double) {
+        get {
+            let kind = optionalInt(Key.calibrationKind, allowed: [0, 1, 2]) ?? 0
+            let value = number(Key.calibrationValue) ?? 0
+            return (kind, (0.5...30).contains(value) ? value : 0)
+        }
+        set {
+            set([0, 1, 2].contains(newValue.kind) ? newValue.kind : 0, Key.calibrationKind)
+            set((0.5...30).contains(newValue.value) ? newValue.value : 0, Key.calibrationValue)
+        }
     }
 
     // MARK: - 设置页（轨迹）

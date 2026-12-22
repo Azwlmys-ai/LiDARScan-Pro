@@ -301,15 +301,31 @@ struct TrajectoryReplayView: View {
     @StateObject private var loopModel = LoopClosureModel()
     @State private var isPlaying = false
     @State private var playTime: TimeInterval = 0
+    /// 已知尺寸校准（2026-12-22）：1 真层高 / 2 真墙长，值米；
+    /// 初值从偏好恢复，应用后重建分层并落盘
+    @State private var calibrationKind: Int
+    @State private var calibrationText: String
 
     init(store: TrajectoryStore, meshStore: MeshStore) {
         samples = store.snapshot().samples
         self.meshStore = meshStore
+        let saved = AppPreferences.calibration
+        _calibrationKind = State(initialValue: saved.kind == 2 ? 2 : 1)
+        _calibrationText = State(initialValue: saved.value > 0
+                                 ? String(format: "%.2f", saved.value) : "")
     }
 
     private var duration: TimeInterval {
         guard samples.count >= 2 else { return 0 }
         return samples.last!.timestamp - samples.first!.timestamp
+    }
+
+    private func applyCalibration() {
+        guard let value = Double(calibrationText.replacingOccurrences(of: ",", with: ".")),
+              (0.5...30).contains(value) else { return }
+        AppPreferences.calibration = (calibrationKind, value)
+        autoMapLoader.restart(samples: samples, meshStore: meshStore,
+                              calibration: (calibrationKind, value))
     }
 
     /// 回放计时器必须放 @State：放 let 的话，View 结构体每次刷新都重建、
@@ -333,6 +349,29 @@ struct TrajectoryReplayView: View {
                     .pickerStyle(.segmented)
                     .padding(.horizontal)
                     .padding(.vertical, 8)
+                    if mode == .layered {
+                        HStack(spacing: 8) {
+                            Text("已知尺寸校准").font(.caption)
+                            Picker("校准类型", selection: $calibrationKind) {
+                                Text("真层高").tag(1)
+                                Text("真墙长").tag(2)
+                            }
+                            .pickerStyle(.segmented).frame(width: 150)
+                            TextField("米", text: $calibrationText)
+                                .keyboardType(.decimalPad)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 76)
+                            Button("应用") { applyCalibration() }.font(.caption)
+                            Button("清除") {
+                                calibrationText = ""
+                                AppPreferences.calibration = (0, 0)
+                                autoMapLoader.restart(samples: samples, meshStore: meshStore,
+                                                      calibration: (0, 0))
+                            }.font(.caption)
+                        }
+                        .padding(.horizontal)
+                        .foregroundColor(AutoMapStyle.text)
+                    }
                     if mode == .loop {
                         LoopClosureView(model: loopModel, samples: samples, meshStore: meshStore)
                     } else {
@@ -370,7 +409,10 @@ struct TrajectoryReplayView: View {
             .preferredColorScheme(mode == .layered ? .dark : nil)
             .onAppear {
                 // 进页就后台建图（默认就是地图）；轨迹太少不建
-                if samples.count >= 2 { autoMapLoader.start(samples: samples, meshStore: meshStore) }
+                if samples.count >= 2 {
+                    autoMapLoader.start(samples: samples, meshStore: meshStore,
+                                        calibration: AppPreferences.calibration)
+                }
             }
             .onDisappear { autoMapLoader.cancel(); loopModel.cancel() }
             .navigationTitle("轨迹回放")
@@ -733,11 +775,13 @@ private final class AutoMapLoader: ObservableObject {
     @Published private(set) var failed = false
     private var task: Task<Void, Never>?
 
-    func start(samples: [TrajectorySample], meshStore: MeshStore) {
+    func start(samples: [TrajectorySample], meshStore: MeshStore,
+               calibration: (kind: Int, value: Double) = (0, 0)) {
         guard task == nil, data == nil else { return }
         failed = false
         task = Task.detached(priority: .userInitiated) { [weak self] in
-            let built = AutoMapBuilder.build(samples: samples, meshStore: meshStore)
+            let built = AutoMapBuilder.build(samples: samples, meshStore: meshStore,
+                                             calibration: calibration)
             if Task.isCancelled { return }
             await MainActor.run {
                 guard let self = self else { return }
@@ -751,6 +795,16 @@ private final class AutoMapLoader: ObservableObject {
     func cancel() {
         task?.cancel()
         task = nil
+    }
+
+    /// 校准应用/清除后整图重建（旧任务取消、旧图丢弃）
+    func restart(samples: [TrajectorySample], meshStore: MeshStore,
+                 calibration: (kind: Int, value: Double)) {
+        task?.cancel()
+        task = nil
+        data = nil
+        failed = false
+        start(samples: samples, meshStore: meshStore, calibration: calibration)
     }
 }
 
@@ -806,13 +860,14 @@ private enum AutoMapBuilder {
     static let cloudMargin: Float = 6.0
     static let maxFloors = 24
 
-    static func build(samples: [TrajectorySample], meshStore: MeshStore) -> AutoMapData? {
+    static func build(samples: [TrajectorySample], meshStore: MeshStore,
+                      calibration: (kind: Int, value: Double) = (0, 0)) -> AutoMapData? {
         guard samples.count >= 2 else { return nil }
         let t0 = samples[0].timestamp
         let worldSamples = samples.filter { $0.worldPosition != nil }
         let aligned = worldSamples.count >= 2
             && Double(worldSamples.count) >= Double(samples.count) * 0.8
-        let poses: [AutoMapPose] = (aligned ? worldSamples : samples).compactMap { s in
+        var poses: [AutoMapPose] = (aligned ? worldSamples : samples).compactMap { s in
             let p = aligned ? s.worldPosition! : s.position
             guard p.x.isFinite, p.y.isFinite, p.z.isFinite else { return nil }
             return AutoMapPose(t: s.timestamp - t0, x: p.x, y: p.y, z: p.z)
@@ -829,6 +884,66 @@ private enum AutoMapBuilder {
             note = "轨迹缺世界坐标，点云对不齐，只显示轨迹"
         }
         if Task.isCancelled { return nil }
+
+        // 已知尺寸校准（2026-12-22 借 blender-anything 给一个已知尺寸定尺）：
+        // 真层高：先按原始轨迹认层距（表观层高），整栋 Y 按真/表观缩放，
+        // 7 层档表观约 2.4 米、输真层高 3.0 就拉回；认不出两层不校准。
+        // 真墙长：按点云/轨迹水平稳健跨度较大的一向缩放 XZ。
+        // 缩放钳 0.7-1.5 防输错数把图拉爆；校准前后写进 note 明示。
+        // 只改回放建图的副本，原始点云/轨迹/导出一根汗毛不动。
+        if calibration.value > 0, calibration.kind == 1 || calibration.kind == 2 {
+            let origin = poses[0]
+            var scale: Float = 1
+            var apparent: Float = 0
+            if calibration.kind == 1 {
+                let (rawCentres, rawRecognised) = detectFloors(poses)
+                if rawRecognised, rawCentres.count >= 2 {
+                    let diffs = zip(rawCentres, rawCentres.dropFirst())
+                        .map { $1 - $0 }.sorted()
+                    apparent = median(diffs)
+                }
+            } else {
+                let basis: [SIMD3<Float>] = points.isEmpty
+                    ? poses.map { SIMD3<Float>($0.x, $0.y, $0.z) } : points
+                func span(_ axis: Int) -> Float {
+                    let vs = basis.map { $0[axis] }.sorted()
+                    guard vs.count > 20 else { return (vs.last ?? 0) - (vs.first ?? 0) }
+                    return vs[Int(Double(vs.count - 1) * 0.995)]
+                        - vs[Int(Double(vs.count - 1) * 0.005)]
+                }
+                apparent = max(span(0), span(2))
+            }
+            if apparent > 0.3 {
+                scale = min(max(Float(calibration.value) / apparent, 0.7), 1.5)
+            }
+            if scale != 1 {
+                if calibration.kind == 1 {
+                    poses = poses.map {
+                        AutoMapPose(t: $0.t, x: $0.x,
+                                    y: origin.y + ($0.y - origin.y) * scale, z: $0.z)
+                    }
+                    points = points.map {
+                        SIMD3<Float>($0.x, origin.y + ($0.y - origin.y) * scale, $0.z)
+                    }
+                } else {
+                    poses = poses.map {
+                        AutoMapPose(t: $0.t, x: origin.x + ($0.x - origin.x) * scale,
+                                    y: $0.y, z: origin.z + ($0.z - origin.z) * scale)
+                    }
+                    points = points.map {
+                        SIMD3<Float>(origin.x + ($0.x - origin.x) * scale, $0.y,
+                                     origin.z + ($0.z - origin.z) * scale)
+                    }
+                }
+                let label = calibration.kind == 1 ? "层高" : "墙长"
+                let text = "已按真\(label) \(String(format: "%.2f", calibration.value)) 米校准（表观 \(String(format: "%.2f", Double(apparent))) 米 ×\(String(format: "%.2f", Double(scale)))，只改回放显示）"
+                note = note.map { text + " · " + $0 } ?? text
+            } else if note == nil {
+                note = calibration.kind == 1
+                    ? "层高校准没生效：认不出两层平台，先扫出两层再校准"
+                    : "墙长校准没生效：水平跨度太小"
+            }
+        }
 
         let (detected, recognised) = detectFloors(poses)
         var centres = detected

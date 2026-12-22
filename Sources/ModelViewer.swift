@@ -16,6 +16,8 @@ struct ModelViewerView: View {
     @ObservedObject var meshStore: MeshStore
     let trajectoryStore: TrajectoryStore
     var withColor: Bool
+    /// 可信度着色（设置页开关）：稠密档三档色，见 MeshStore.confidenceSnapshot
+    var confidenceColoring: Bool = false
     @Environment(\.dismiss) private var dismiss
     /// 0 实心 / 1 线框 / 2 稠密 / 3 融合 / 4 精细（TSDF，手动生成，不写偏好）
     @State private var displayMode: Int
@@ -64,8 +66,10 @@ struct ModelViewerView: View {
                     if displayMode == 4 {
                         FineModelView(meshStore: meshStore, trajectoryStore: trajectoryStore)
                     } else {
-                        Model3DView(meshStore: meshStore, withColor: withColor, displayMode: displayMode,
+                        Model3DView(meshStore: meshStore, trajectoryStore: trajectoryStore,
+                                    withColor: withColor, displayMode: displayMode,
                                     insideView: insideView, cropRadius: cropRadius,
+                                    confidenceColoring: confidenceColoring,
                                     onDrawn: { drawnText = $0 })
                     }
                 }
@@ -108,8 +112,13 @@ struct ModelViewerView: View {
                         }
                     }
                     }
+                    if confidenceColoring && displayMode == 2 {
+                        Text("可信度：绿=实测（多帧看见无矛盾）· 黄=估算（少帧/少量矛盾）· 红=猜测（矛盾多或跟踪失效时段出生）")
+                            .font(.caption2).foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     if displayMode == 3 {
-                        Text("融合：激光雷达几何＋照片贴图；稠密点云为原始实测")
+                        Text("融合：激光雷达几何＋照片贴图（推断生成）；稠密点云为原始实测")
                             .font(.caption2).foregroundColor(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -154,10 +163,12 @@ struct ModelViewerView: View {
 /// 数据还没加载完时切档/范围/视角只记录最新选择，加载完按最新选择建。
 struct Model3DView: UIViewRepresentable {
     let meshStore: MeshStore
+    var trajectoryStore: TrajectoryStore? = nil
     let withColor: Bool
     let displayMode: Int
     let insideView: Bool
     let cropRadius: Float
+    var confidenceColoring: Bool = false
     let onDrawn: (String) -> Void
 
     /// 一次显示选择（档位/视角/范围）。后台准备只认捕获的这一份，
@@ -166,7 +177,8 @@ struct Model3DView: UIViewRepresentable {
         let displayMode: Int
         let insideView: Bool
         let cropRadius: Float
-        var key: String { "\(displayMode)-\(insideView)-\(cropRadius)" }
+        var confidenceColoring: Bool = false
+        var key: String { "\(displayMode)-\(insideView)-\(cropRadius)-\(confidenceColoring)" }
     }
 
     /// 打开时取一次的源数据快照（后台取，之后只读；数组是值类型，
@@ -175,6 +187,9 @@ struct Model3DView: UIViewRepresentable {
         let generation: Int
         let denseVertices: [SIMD3<Float>]
         let denseColors: [SIMD3<UInt8>]
+        /// 可信度三档色（与 denseVertices 一一对应）+ 三档计数文字
+        let denseTierColors: [SIMD3<UInt8>]
+        let tierText: String
         let meshVertices: [SIMD3<Float>]
         let meshNormals: [SIMD3<Float>]
         let meshFaces: [UInt32]
@@ -208,7 +223,8 @@ struct Model3DView: UIViewRepresentable {
     }
 
     private var selection: Selection {
-        Selection(displayMode: displayMode, insideView: insideView, cropRadius: cropRadius)
+        Selection(displayMode: displayMode, insideView: insideView, cropRadius: cropRadius,
+                  confidenceColoring: confidenceColoring)
     }
 
     func makeUIView(context: Context) -> SCNView {
@@ -259,10 +275,30 @@ struct Model3DView: UIViewRepresentable {
             // 物件隔离靠范围裁剪，不再另设“只看物件”开关）。
             // 三次取数之间若被清空重扫（代数变了）就整份重取，
             // 免得稠密/网格/颜色跨两轮扫描拼在一起。
+            // 跟踪失效/长间断时段（可信度红档）：全无效多半是关了记录朝向，
+            // 那时不拿它判点，免得整团误红
+            let samples = self.trajectoryStore?.snapshot().samples ?? []
+            var unreliable: [(TimeInterval, TimeInterval)] = []
+            if samples.contains(where: { $0.orientationValid }) {
+                var start: TimeInterval?
+                for (a, b) in zip(samples, samples.dropFirst()) {
+                    if !a.orientationValid, start == nil { start = a.timestamp }
+                    if a.orientationValid, let s = start {
+                        unreliable.append((s - 1, a.timestamp + 1)); start = nil
+                    }
+                    if b.timestamp - a.timestamp > 2 {
+                        unreliable.append((a.timestamp, b.timestamp))
+                    }
+                }
+                if let s = start, let last = samples.last {
+                    unreliable.append((s - 1, last.timestamp + 1))
+                }
+            }
             var source: SourceData?
             while view != nil, source == nil {
                 let generation = store.currentGeneration
-                let dense = store.denseSnapshot(maxPoints: MeshStore.denseDisplayCap)
+                let dense = store.confidenceSnapshot(maxPoints: MeshStore.denseDisplayCap,
+                                                     unreliable: unreliable)
                 let mesh = store.mergedVerticesAndFaces(includeEnvironment: true)
                 let colors: [SIMD3<UInt8>]? = withColor && !mesh.vertices.isEmpty
                     ? store.colors(for: mesh.vertices) : nil
@@ -272,6 +308,8 @@ struct Model3DView: UIViewRepresentable {
                 if store.currentGeneration == generation {
                     source = SourceData(generation: generation,
                                         denseVertices: dense.vertices, denseColors: dense.colors,
+                                        denseTierColors: dense.tierColors,
+                                        tierText: "实测 \(dense.measured) · 估算 \(dense.estimated) · 猜测 \(dense.guessed)",
                                         meshVertices: mesh.vertices, meshNormals: mesh.normals,
                                         meshFaces: mesh.faces, meshColors: colors,
                                         fusionFrames: fusion)
@@ -449,15 +487,18 @@ struct Model3DView: UIViewRepresentable {
         let wantDense = (selection.displayMode == 2 || selection.displayMode == 3)
             && !source.denseVertices.isEmpty
         if wantDense {
+            let palette = selection.confidenceColoring
+                ? source.denseTierColors : source.denseColors
             var vs: [SIMD3<Float>] = []
             var cs: [SIMD3<UInt8>] = []
             for (i, v) in source.denseVertices.enumerated() {
                 if let center0, simd_distance(v, center0) > cropRadius { continue }
-                vs.append(v); cs.append(source.denseColors[i])
+                vs.append(v); cs.append(palette[i])
             }
-            if vs.isEmpty { vs = source.denseVertices; cs = source.denseColors }
+            if vs.isEmpty { vs = source.denseVertices; cs = palette }
             boundsPts = vs
             drawn = fallbackPrefix + "稠密 \(vs.count) 点"
+                + (selection.confidenceColoring ? " · " + source.tierText : "")
             geometry = .dense(vertices: vs, colors: cs)
         } else if source.meshVertices.count >= 3, source.meshFaces.count >= 3 {
             // 网格裁剪：只留面心在半径内的三角，顶点重编号
@@ -490,7 +531,10 @@ struct Model3DView: UIViewRepresentable {
         } else if !source.denseVertices.isEmpty {
             boundsPts = source.denseVertices
             drawn = fallbackPrefix + "稠密 \(source.denseVertices.count) 点"
-            geometry = .dense(vertices: source.denseVertices, colors: source.denseColors)
+                + (selection.confidenceColoring ? " · " + source.tierText : "")
+            geometry = .dense(vertices: source.denseVertices,
+                              colors: selection.confidenceColoring
+                                  ? source.denseTierColors : source.denseColors)
         } else {
             return nil
         }
@@ -1255,10 +1299,15 @@ struct SavedFusionModelView: View {
                                 .font(.caption2).foregroundColor(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                         } else if displayMode == 3 {
-                            Text("融合：激光雷达几何＋照片贴图；稠密点云为原始实测")
+                            Text("融合：激光雷达几何＋照片贴图（推断生成）；稠密点云为原始实测")
                                 .font(.caption2).foregroundColor(.secondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                        }
+                    }
+                    if AppPreferences.confidenceColoring && displayMode == 2 {
+                        Text("可信度：存档没存支持数/矛盾数，整团按估算（黄）显示，不冒充实测")
+                            .font(.caption2).foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     }
                     .padding()
                 }
@@ -1288,7 +1337,8 @@ private struct SavedFusion3DView: UIViewRepresentable {
 
     private var selection: Model3DView.Selection {
         Model3DView.Selection(displayMode: displayMode, insideView: insideView,
-                              cropRadius: cropRadius)
+                              cropRadius: cropRadius,
+                              confidenceColoring: AppPreferences.confidenceColoring)
     }
 
     func makeUIView(context: Context) -> SCNView {
@@ -1431,9 +1481,15 @@ private struct SavedFusion3DView: UIViewRepresentable {
         for (i, v) in dense.vertices.enumerated() {
             if let center0, simd_distance(v, center0) > selection.cropRadius { continue }
             vs.append(v)
-            cs.append(dense.colors[i])
+            cs.append(selection.confidenceColoring
+                      ? MeshStore.tierEstimatedColor : dense.colors[i])
         }
-        if vs.isEmpty { vs = dense.vertices; cs = dense.colors }
+        if vs.isEmpty {
+            vs = dense.vertices
+            cs = selection.confidenceColoring
+                ? [SIMD3<UInt8>](repeating: MeshStore.tierEstimatedColor, count: vs.count)
+                : dense.colors
+        }
         let (minP, maxP) = Model3DView.robustBounds(vs)
         let prepared = Model3DView.Prepared(
             geometry: .dense(vertices: vs, colors: cs),

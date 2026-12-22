@@ -27,6 +27,7 @@ struct ContentView: View {
     @State private var blueGrid = AppPreferences.blueGrid
     /// 演示分屏（宣传片）：默认关；标记只存会话内坐标，不入档不识别
     @State private var demoSplit = AppPreferences.demoSplit
+    @State private var confidenceColoring = AppPreferences.confidenceColoring
     @State private var demoMarkers: [SIMD3<Float>] = []
     @State private var miniMapCollapsed = false
     @State private var shareURLs: [URL] = []
@@ -151,6 +152,7 @@ struct ContentView: View {
                              objectRecognition: $objectRecognition,
                              floorProgress: $floorProgress, miniMap: $miniMap,
                              blueGrid: $blueGrid, demoSplit: $demoSplit,
+                             confidenceColoring: $confidenceColoring,
                              trajectoryRecording: trajectoryRecordingBinding,
                              datasetRecording: datasetRecordingBinding,
                              isScanDataLocked: isScanDataLocked)
@@ -166,7 +168,7 @@ struct ContentView: View {
             // 自动地图要稠密点云（恢复的只读点云也在 meshStore 里）：
             // 回放页进页后台取一次快照建图，不观察、不改数据
             .sheet(isPresented: $showReplay) { TrajectoryReplayView(store: trajectoryStore, meshStore: meshStore) }
-            .sheet(isPresented: $showModelViewer) { ModelViewerView(meshStore: meshStore, trajectoryStore: trajectoryStore, withColor: exportColor) }
+            .sheet(isPresented: $showModelViewer) { ModelViewerView(meshStore: meshStore, trajectoryStore: trajectoryStore, withColor: exportColor, confidenceColoring: confidenceColoring) }
             .sheet(isPresented: $showPanorama) { PanoramaCaptureView() }
             // 照片建模自带标题和关闭；独立采集会话，入口先停激光雷达
             // 扫描（同全景），关页不自动恢复扫描，用户自己再点开始
@@ -253,6 +255,9 @@ struct ContentView: View {
             }
             .onChange(of: demoSplit) { _, value in
                 AppPreferences.demoSplit = value; syncGuidanceOptions()
+            }
+            .onChange(of: confidenceColoring) { _, value in
+                AppPreferences.confidenceColoring = value
             }
             .onChange(of: scanPageVisible) { _, visible in
                 recognizer.setPageVisible(visible)
@@ -809,6 +814,7 @@ struct ContentView: View {
                                 Button("USDZ 模型") { export(.usdz) }
                             }
                             Button("轨迹") { exportTrajectory() }
+                            Button("平面尺寸清单") { exportRoomDimensions() }
                             // 恢复只读档也能导（稠密点+轨迹；无融合照片包里明说）
                             Button("CAD 数据包（电脑后处理）") { exportCADPackage() }
                             if !meshStore.isRecoveredReadOnly {
@@ -1565,6 +1571,9 @@ struct ContentView: View {
                 }))
             }
             jobs.append(("轨迹", { try Exporters.exportTrajectory(store: self.trajectoryStore) }))
+            jobs.append(("平面尺寸清单", {
+                try Exporters.exportRoomDimensions(meshStore: self.meshStore)
+            }))
             jobs.append(("CAD 数据包", {
                 try Exporters.exportCADPackage(meshStore: self.meshStore,
                                                trajectoryStore: self.trajectoryStore)
@@ -1619,6 +1628,31 @@ struct ContentView: View {
             } catch {
                 DispatchQueue.main.async {
                     self.statusText = "导出轨迹失败：\(error.localizedDescription)"
+                    self.isExporting = false
+                }
+            }
+        }
+    }
+
+    /// 平面尺寸清单导出（后台拟合，见 Exporters.exportRoomDimensions）
+    private func exportRoomDimensions() {
+        guard !isExporting else { return }
+        isExporting = true
+        statusText = "正在拟合平面尺寸…"
+        DispatchQueue.global(qos: .userInitiated).async {
+            do {
+                let url = try Exporters.exportRoomDimensions(meshStore: meshStore)
+                DispatchQueue.main.async {
+                    self.history.append(ScanRecord(name: url.lastPathComponent, date: Date(),
+                                                   detail: "平面尺寸清单", urls: [url]))
+                    self.shareURLs = [url]
+                    self.showShare = true
+                    self.statusText = "尺寸清单已生成 \(url.lastPathComponent)，选存到文件或 AirDrop"
+                    self.isExporting = false
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.statusText = "尺寸清单失败：\(error.localizedDescription)"
                     self.isExporting = false
                 }
             }
@@ -2425,6 +2459,7 @@ struct SettingsView: View {
     @Binding var miniMap: Bool
     @Binding var blueGrid: Bool
     @Binding var demoSplit: Bool
+    @Binding var confidenceColoring: Bool
     var trajectoryRecording: Binding<Bool>
     var datasetRecording: Binding<Bool>
     var isScanDataLocked: Bool
@@ -2433,12 +2468,17 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("扫描") {
+                Section {
                     Picker("实时显示", selection: $pointCloud) {
                         Text("线框").tag(false)
                         Text("点云").tag(true)
                     }
                     .pickerStyle(.segmented)
+                    Toggle("可信度着色（3D 稠密档）", isOn: $confidenceColoring)
+                } header: {
+                    Text("扫描")
+                } footer: {
+                    Text("绿=实测（多帧看见无矛盾）、黄=估算（少帧或少量矛盾）、红=猜测（矛盾多或跟踪失效时段出生）；融合/高斯是推断生成。存档没存支持数，整团按估算黄显示。")
                 }
                 Section {
                     Toggle("YOLO 识别", isOn: $objectRecognition)

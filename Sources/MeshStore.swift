@@ -1946,6 +1946,62 @@ final class MeshStore: ObservableObject {
         return (vertices, colors)
     }
 
+    // MARK: - 可信度着色（2026-12-22 借 blender-anything 标注思路）
+    //
+    // 稠密点全是激光实测进来的，没有凭空生成的点；三档分的是证据强弱：
+    // 实测（绿）= 被 >=3 个关键帧看见且从没被自由空间判矛盾；
+    // 估算（黄）= 只被 1-2 帧看见、或有少量矛盾，位置靠平均/推断；
+    // 猜测（红）= 矛盾 >=3 或矛盾多于支持（高嫌疑飞点/遮挡冲突），
+    // 或出生在跟踪失效/长间断时段（漂移区，位姿本身不可信）。
+    // 融合面片/高斯是推断生成，不在本快照内，界面另行明示。
+    struct ConfidenceSnapshot {
+        let vertices: [SIMD3<Float>]
+        let colors: [SIMD3<UInt8>]          // 真彩
+        let tierColors: [SIMD3<UInt8>]      // 三档色，与 vertices 一一对应
+        let measured: Int
+        let estimated: Int
+        let guessed: Int
+    }
+
+    static let tierMeasuredColor = SIMD3<UInt8>(46, 204, 113)
+    static let tierEstimatedColor = SIMD3<UInt8>(241, 196, 15)
+    static let tierGuessedColor = SIMD3<UInt8>(231, 76, 60)
+
+    /// unreliable: 跟踪失效/长间断时段（与 birthTime 同为 ARFrame 时间域）
+    func confidenceSnapshot(maxPoints: Int,
+                            unreliable: [(TimeInterval, TimeInterval)]) -> ConfidenceSnapshot {
+        lock.lock()
+        let all = Array(densePoints.values)
+        lock.unlock()
+        let stride = maxPoints > 0 && all.count > maxPoints
+            ? Int(ceil(Double(all.count) / Double(maxPoints))) : 1
+        var vertices: [SIMD3<Float>] = []
+        var colors: [SIMD3<UInt8>] = []
+        var tiers: [SIMD3<UInt8>] = []
+        var measured = 0, estimated = 0, guessed = 0
+        vertices.reserveCapacity(all.count / stride + 1)
+        colors.reserveCapacity(all.count / stride + 1)
+        tiers.reserveCapacity(all.count / stride + 1)
+        var i = 0
+        while i < all.count {
+            let p = all[i]
+            let bornUnreliable = unreliable.contains { p.birthTime >= $0.0 && p.birthTime <= $0.1 }
+            let tier: SIMD3<UInt8>
+            if bornUnreliable || p.contradictionCount >= 3
+                || p.contradictionCount > p.supportCount {
+                tier = Self.tierGuessedColor; guessed += 1
+            } else if p.supportCount >= 3 && p.contradictionCount == 0 {
+                tier = Self.tierMeasuredColor; measured += 1
+            } else {
+                tier = Self.tierEstimatedColor; estimated += 1
+            }
+            vertices.append(p.position); colors.append(p.color); tiers.append(tier)
+            i += stride
+        }
+        return ConfidenceSnapshot(vertices: vertices, colors: colors, tierColors: tiers,
+                                  measured: measured, estimated: estimated, guessed: guessed)
+    }
+
     // MARK: - 精细模型输入/缓存（2026-12-15 第 6 项，见 ModelViewer FineModelBuilder）
 
     /// 精细模型用的稠密点：清理口径（高嫌疑飞点不进 TSDF，原始数据不动），
