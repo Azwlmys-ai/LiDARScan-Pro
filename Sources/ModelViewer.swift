@@ -28,10 +28,12 @@ struct ModelViewerView: View {
     @State private var cropRadius: Float
     @State private var drawnText = ""
 
-    init(meshStore: MeshStore, trajectoryStore: TrajectoryStore, withColor: Bool) {
+    init(meshStore: MeshStore, trajectoryStore: TrajectoryStore, withColor: Bool,
+         confidenceColoring: Bool = false) {
         _meshStore = ObservedObject(wrappedValue: meshStore)
         self.trajectoryStore = trajectoryStore
         self.withColor = withColor
+        self.confidenceColoring = confidenceColoring
         // 恢复显示偏好，但按本轮真有的数据兜底：偏好融合却无融合帧、
         // 偏好稠密却无稠密点、偏好实心/线框却无网格，一律回退有数据的
         // 一档，不打开空白。回退不写偏好，下轮数据齐了仍按用户偏好开。

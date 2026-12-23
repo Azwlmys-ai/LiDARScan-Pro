@@ -120,7 +120,13 @@ struct ContentView: View {
                                      demoSplit: demoSplit)
     }
 
+    // body 拆两段（2026-12-23）：修饰符链太长，编译器类型检查超时，
+    // 拆成 mainTabs + withLifecycleModifiers 两段分别推断
     var body: some View {
+        withLifecycleModifiers(withChangeHandlers(mainTabs))
+    }
+
+    private var mainTabs: some View {
         NavigationStack {
             TabView(selection: $selectedTab) {
                 scanTab
@@ -152,10 +158,10 @@ struct ContentView: View {
                              objectRecognition: $objectRecognition,
                              floorProgress: $floorProgress, miniMap: $miniMap,
                              blueGrid: $blueGrid, demoSplit: $demoSplit,
-                             confidenceColoring: $confidenceColoring,
                              trajectoryRecording: trajectoryRecordingBinding,
                              datasetRecording: datasetRecordingBinding,
-                             isScanDataLocked: isScanDataLocked)
+                             isScanDataLocked: isScanDataLocked,
+                             confidenceBinding: $confidenceColoring)
             }
             // B6：从规划页回来时，如果点了“开始引导”（isActive 为真），自动开始扫描
             .sheet(isPresented: $showRoutePlanner, onDismiss: {
@@ -226,6 +232,11 @@ struct ContentView: View {
             } message: {
                 Text("系统引导请求重新开始。确认会清空当前点云、轨迹和路线，清空后找不回来；取消则当前扫描原样保留。")
             }
+        }
+    }
+
+    private func withChangeHandlers<V: View>(_ content: V) -> some View {
+        content
             .onChange(of: arDiagnostics.resetRequestToken) { _, token in
                 if token > 0 { showCoachingResetConfirmation = true }
             }
@@ -262,6 +273,10 @@ struct ContentView: View {
             .onChange(of: scanPageVisible) { _, visible in
                 recognizer.setPageVisible(visible)
             }
+    }
+
+    private func withLifecycleModifiers<V: View>(_ content: V) -> some View {
+        content
             .onAppear {
                 recognizer.setEnabled(objectRecognition)
                 recognizer.setPageVisible(scanPageVisible)
@@ -287,7 +302,6 @@ struct ContentView: View {
             .onChange(of: routePlanner.finished) { _, done in
                 if done { statusText = "路线走完了" }
             }
-        }
     }
 
     // MARK: - 扫描页
@@ -2459,11 +2473,37 @@ struct SettingsView: View {
     @Binding var miniMap: Bool
     @Binding var blueGrid: Bool
     @Binding var demoSplit: Bool
-    @Binding var confidenceColoring: Bool
     var trajectoryRecording: Binding<Bool>
     var datasetRecording: Binding<Bool>
     var isScanDataLocked: Bool
+    var confidenceBinding: Binding<Bool>
     @Environment(\.dismiss) private var dismiss
+
+    init(trajectoryStore: TrajectoryStore, meshStore: MeshStore,
+         arDiagnostics: ARDiagnostics,
+         pointCloud: Binding<Bool>, exportColor: Binding<Bool>,
+         objectRecognition: Binding<Bool>, floorProgress: Binding<Bool>,
+         miniMap: Binding<Bool>, blueGrid: Binding<Bool>,
+         demoSplit: Binding<Bool>,
+         trajectoryRecording: Binding<Bool>,
+         datasetRecording: Binding<Bool>,
+         isScanDataLocked: Bool,
+         confidenceBinding: Binding<Bool>) {
+        self.trajectoryStore = trajectoryStore
+        self.meshStore = meshStore
+        self.arDiagnostics = arDiagnostics
+        self._pointCloud = pointCloud
+        self._exportColor = exportColor
+        self._objectRecognition = objectRecognition
+        self._floorProgress = floorProgress
+        self._miniMap = miniMap
+        self._blueGrid = blueGrid
+        self._demoSplit = demoSplit
+        self.trajectoryRecording = trajectoryRecording
+        self.datasetRecording = datasetRecording
+        self.isScanDataLocked = isScanDataLocked
+        self.confidenceBinding = confidenceBinding
+    }
 
     var body: some View {
         NavigationStack {
@@ -2474,7 +2514,7 @@ struct SettingsView: View {
                         Text("点云").tag(true)
                     }
                     .pickerStyle(.segmented)
-                    Toggle("可信度着色（3D 稠密档）", isOn: $confidenceColoring)
+                    Toggle("可信度着色（3D 稠密档）", isOn: confidenceBinding)
                 } header: {
                     Text("扫描")
                 } footer: {
