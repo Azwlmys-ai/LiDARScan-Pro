@@ -1,6 +1,8 @@
 import ARKit
 import Combine
 import CoreImage
+import CoreML
+import Darwin
 import Foundation
 import simd
 import UIKit
@@ -22,6 +24,15 @@ struct FusionKeyframe {
     let fx: Float; let fy: Float; let cx: Float; let cy: Float // 深度图坐标系内参
     let transform: simd_float4x4
     let mode: ScanMode
+}
+
+/// Depth Pro 2 补洞的一个估算点：世界坐标 + 同帧照片真彩 +
+/// 原激光置信度（0/1，补的就是 conf<2 区）。估算层专用类型，
+/// 与实测 DensePoint 分开，免得哪条真值链顺手把它当实测用了。
+struct DepthFillPoint {
+    let position: SIMD3<Float>
+    let color: SIMD3<UInt8>
+    let confidence: UInt8
 }
 
 /// 扫描反馈种类（2026-12-13 第一批）：与 MeshStore.scanFeedback 文字同一次
@@ -167,6 +178,18 @@ final class MeshStore: ObservableObject {
     /// RGB-D 融合关键帧（扫描时自动采集，不依赖数据集开关，见融合一节）
     @Published var fusionFrameCount = 0
     @Published var fusionStatus = "融合关键帧：0/64 帧，待扫描"
+    /// Depth Pro 2 补洞估算层（2026-12-24）：与稠密实测点云分开存，
+    /// 不进 densePoints、不进尺寸/平面清单/默认导出；3D 稠密档紫色叠加，
+    /// 导出走单独文件并在文件头标明估算。清空重扫同步清（见 reset）。
+    @Published private(set) var depthFillPointCount = 0
+    @Published private(set) var depthFillStatus = "补洞估算层：未运行（设置页开启后，停扫时手动补一帧）"
+    @Published private(set) var depthFillBusy = false
+    private var depthFillPointsStorage: [DepthFillPoint] = []
+    private var depthFillGeneration = -1
+    private var depthFillRunning = false
+    /// 只在 depthFillQueue 上碰（懒加载，一次建好复用）
+    private var depthFillModelStorage: MLModel?
+    private let depthFillQueue = DispatchQueue(label: "com.lidarscan.depth-fill", qos: .userInitiated)
     /// 崩溃恢复的只读态（2026-12-14 自动保存）：点云是上一次进程的
     /// AR 世界坐标，没有定位地图、新会话原点也对不上，所以只能看 3D /
     /// 导出点云和轨迹，绝不能接着扫（新点会和旧点混在两个坐标系里）。
@@ -241,7 +264,8 @@ final class MeshStore: ObservableObject {
         let annotation = ScanAnnotation(text: text, worldPosition: position)
         guard annotation.validationProblem == nil else { return .invalid }
         lock.lock(); defer { lock.unlock() }
-        guard dataGeneration == generation else { return .invalid }
+        // 航向配准冻结期位置是暂定航向，标注落下去会偏，先不收
+        guard dataGeneration == generation, headingRegistration == nil else { return .invalid }
         guard annotationsStorage.count < ScanAnnotation.maxCount else { return .full }
         guard annotationsStorage.filter({ $0.text.hasPrefix("识别：") }).count < 40
         else { return .full }
@@ -262,7 +286,11 @@ final class MeshStore: ObservableObject {
     }
     private func meshDiagnosticsLocked() -> String {
         let archivedVertices = archivedIDs.reduce(0) { $0 + (chunks[$1]?.vertices.count ?? 0) }
-        return "网格块：活跃 \(chunks.count - archivedIDs.count) · 归档 \(archivedIDs.count) · 归档顶点 \(archivedVertices) · 重定位 \(relocalizingEvents) · 跳变校正 \(jumpCorrectionCount)"
+        var text = "网格块：活跃 \(chunks.count - archivedIDs.count) · 归档 \(archivedIDs.count) · 归档顶点 \(archivedVertices) · 重定位 \(relocalizingEvents) · 跳变校正 \(jumpCorrectionCount)"
+        if headingRegisteredCount > 0 || headingUncertainCount > 0 {
+            text += " · 航向配准 \(headingRegisteredCount) · 方向未校准 \(headingUncertainCount)"
+        }
+        return text
     }
 
     /// A3 修法：按位置缓存的颜色（1cm 量化）。只用最后一帧着色时，
@@ -438,21 +466,52 @@ final class MeshStore: ObservableObject {
     private var demoSmoothCamera: SIMD3<Float>?
     private var demoSmoothForward = SIMD2<Float>(0, 0)
     private var demoSmoothTime: TimeInterval = 0
-    // MARK: - 重定位原点跳变校正（2026-12-18 办公室真数据）
+    // MARK: - 重定位原点跳变校正（2026-12-18 办公室真数据；2026-12-24 改航向配准）
     //
     // 办公室轨迹 0.5s 内跳 17.8/19.1/16.1m 多次：ARKit 重定位改写世界
     // 原点，已累积点云留在旧坐标、新数据进新坐标，整份扫描切成错位子图。
-    // 修法：检测到物理上不可能的位姿跳变时，假设跳变瞬间相机没动，算
-    // 校正变换 W' = W * prevRaw * inverse(newRaw)，之后所有新数据
-    // （稠密点/网格/轨迹/融合/数据集/引导/分屏）都乘 W 映射回原坐标系，
-    // 已累积数据一字不动。阈值按物理速度留足余量：正常走路 0.5m/s、
-    // 快走 1.2m/s、转身 45°/s，跳变是数米/数十度量级，不会误触发；
-    // 跟踪受限间隙里用户可能真走动，间隙越长阈值放得越宽，超 10m
-    // 的跳变不论间隙都校正（盲走 10m 还在扫不现实）。
+    // 旧修法全刚体对齐失效前位姿 W' = W * prevRaw * inverse(newRaw)：
+    // 2026-12-23 七层楼实测翻车——失效 3.5 秒里用户在平台真实转身，
+    // 全刚体把真转身一并抹掉，上半栋整体转了约 81°；另一次失效航向
+    // 漂移约 60° 又因转角判定只看 dt<=4 秒被漏检，高层再转约 50°。
+    //
+    // 新修法（2026-12-24）：校正只对齐位置+重力，航向不盲抹。
+    // W 的旋转恒为绕 Y（重力轴）的航向旋转；位移跳变时把恢复位置
+    // 对齐到失效前校正位置，转角跳变（位置钉住、航向大变）时位置
+    // 保持连续，航向先按原始航向暂定（真转身得以保留）。随后冻结
+    // 收点几秒，提示对着已扫墙面慢扫，拿恢复后深度样本与断点前
+    // 点云做重叠区配准估航向偏移 Δδ（绕断点 Y 轴搜 -180..180°，
+    // 体素重合率打分）；配准通过才把 Δδ 并入 W，不过就保留暂定
+    // 航向并明示「这段方向可能偏」，绝不静默拧整栋。转角判定放宽
+    // 到 dt<=12 秒，并用位置移动区分：走动中转身（位置明显移动）
+    // 不触发，原地转身/漂移（位置钉住）触发配准，由重叠区裁决
+    // 是真转身（Δδ≈0）还是漂移（Δδ≈-漂移量）。已累积数据一字不动。
     private var worldCorrection = matrix_identity_float4x4
     private var lastRawNormalTransform: simd_float4x4?
     private var lastRawNormalTime: TimeInterval = 0
     private var jumpCorrectionCount = 0
+    /// 航向配准进行中状态（只在锁下访问）：冻结收点期间的参考体素、
+    /// 恢复后深度样本与断点位置。配准完成/失败即清，解冻收点。
+    private struct HeadingRegistration {
+        let id: Int
+        let pivot: SIMD3<Float>
+        let startTime: TimeInterval
+        var deadline: TimeInterval
+        let reference: Set<SIMD3<Int32>>
+        var samples: [SIMD3<Float>] = []
+        var lastSampleTime: TimeInterval = 0
+        var lastEvalTime: TimeInterval = 0
+        var evaluating = false
+        var restarts: Int
+    }
+    private var headingRegistration: HeadingRegistration?
+    private var headingRegistrationSeq = 0
+    private var headingRegisteredCount = 0
+    private var headingUncertainCount = 0
+    /// 配准冻结中（轨迹/路线引导据此停记，免得暂定航向的位姿入档）
+    var isHeadingRegistrationPending: Bool {
+        lock.lock(); defer { lock.unlock() }; return headingRegistration != nil
+    }
     /// 断点提示（2026-12-21）：跳变校正/长间隙恢复后置位，胶囊持续提示
     /// 回断点补扫拼接，到期自动消失。frame.timestamp 时钟。
     private var breakpointUntil: TimeInterval = 0
@@ -721,8 +780,10 @@ final class MeshStore: ObservableObject {
                     demoPoseGeneration = dataGeneration
                 }
             }
+            // 航向配准冻结期相机位置是暂定航向口径，不进引导轨迹
             let last = guidanceTrail.last
-            if last == nil || simd_distance(camera, last!.position) >= ScanGuidanceConfig.trailSpacing
+            if headingRegistration == nil,
+               last == nil || simd_distance(camera, last!.position) >= ScanGuidanceConfig.trailSpacing
                 || now - last!.timestamp >= ScanGuidanceConfig.trailInterval {
                 if guidanceTrail.count >= ScanGuidanceConfig.trailCap {
                     guidanceTrail = guidanceTrail.enumerated()
@@ -978,6 +1039,313 @@ final class MeshStore: ObservableObject {
         return Float(acos(cosine) * 180 / Double.pi)
     }
 
+    // MARK: - 航向配准（2026-12-24，见 worldCorrection 注释）
+    //
+    // 参考 = 断点前点云在断点周围（水平 7m、上下 4m）的 0.12m 体素集；
+    // 样本 = 冻结期恢复后深度反投影点（暂定航向坐标，离断点水平
+    // 0.8-7m，太近的点绕 Y 转不动、稀释判别力，不要）。Δδ 粗搜
+    // -180..175° 步长 5°、再 ±5° 步长 1° 精修，打分 = 样本旋转后
+    // 落入参考体素（或面邻居）的比例。通过门槛（离线合成楼梯间
+    // 验证：真转身 Δδ≈0、漂移 60° 估 -61°、无重叠分数 0 被拒）：
+    // 最佳分 >=0.35、领先次峰（15° 外）>=0.08、非小偏移时还要比
+    // 暂定航向（Δδ=0）高 >=0.10。不通过保留暂定航向并明示。
+    private static let headingVoxel: Float = 0.12
+    private static let headingMinScore: Float = 0.35
+    private static let headingMinMargin: Float = 0.08
+
+    /// 绕重力轴 Y 的航向旋转矩阵（弧度）。列向量口径与 simd 一致：
+    /// x' = x·cos + z·sin，z' = -x·sin + z·cos。
+    private static func yawRotation(radians: Float) -> simd_float3x3 {
+        let c = cos(radians), s = sin(radians)
+        return simd_float3x3(columns: (
+            SIMD3<Float>(c, 0, -s),
+            SIMD3<Float>(0, 1, 0),
+            SIMD3<Float>(s, 0, c)))
+    }
+
+    private static func makeTransform(rotation: simd_float3x3,
+                                      translation: SIMD3<Float>) -> simd_float4x4 {
+        simd_float4x4(columns: (
+            SIMD4<Float>(rotation.columns.0, 0),
+            SIMD4<Float>(rotation.columns.1, 0),
+            SIMD4<Float>(rotation.columns.2, 0),
+            SIMD4<Float>(translation, 1)))
+    }
+
+    /// 跳变校正落位（持锁调用）：只对齐位置+重力，航向暂定原始航向，
+    /// 随后冻结收点做重叠区配准。alignPosition=true 把恢复位置对齐
+    /// 失效前校正位置（原点重置）；false 位置保持连续（航向漂移）。
+    /// 参考体素不足（刚开扫/断点周围没扫过）就不冻结，但明示方向
+    /// 可能偏（点云还很少时不吓唬人，只给普通断点提示）。
+    private func applyJumpCorrectionLocked(prevRaw: simd_float4x4,
+                                           rawTransform: simd_float4x4,
+                                           alignPosition: Bool,
+                                           interruptedSeconds: TimeInterval?,
+                                           now: TimeInterval) {
+        let prevCorrected = worldCorrection * prevRaw
+        let prevPos = SIMD3<Float>(prevCorrected.columns.3.x,
+                                   prevCorrected.columns.3.y,
+                                   prevCorrected.columns.3.z)
+        let rawPos = SIMD3<Float>(rawTransform.columns.3.x,
+                                  rawTransform.columns.3.y,
+                                  rawTransform.columns.3.z)
+        // 暂定航向偏移 = 旧校正的航向分量（旧 W 本就是航向旋转；
+        // 原点重置时等于假设新原始坐标轴与旧轴对齐，真转身保留，
+        // 假设错了由配准 Δδ 纠正）
+        let provisionalYaw = atan2(worldCorrection.columns.2.x,
+                                   worldCorrection.columns.2.z)
+        let rotation = Self.yawRotation(radians: provisionalYaw)
+        let currentCorrected = worldCorrection * rawTransform
+        let desiredPos = alignPosition
+            ? prevPos
+            : SIMD3<Float>(currentCorrected.columns.3.x,
+                           currentCorrected.columns.3.y,
+                           currentCorrected.columns.3.z)
+        worldCorrection = Self.makeTransform(
+            rotation: rotation,
+            translation: desiredPos - rotation * rawPos)
+        jumpCorrectionCount += 1
+        demoSmoothCamera = nil
+        demoSmoothTime = 0
+        smoothedLinear = 0; smoothedAngular = 0; motionEstimateValid = false
+
+        // 参考体素：断点前点云在断点周围的部分（冻结期不收新点，
+        // 参考不会被暂定航向的新数据污染）
+        var reference: Set<SIMD3<Int32>> = []
+        if densePoints.count >= 2000 {
+            for point in densePoints.values {
+                let dx = point.position.x - desiredPos.x
+                let dz = point.position.z - desiredPos.z
+                guard dx * dx + dz * dz <= 49,
+                      abs(point.position.y - desiredPos.y) <= 4 else { continue }
+                reference.insert(voxelKey(point.position, voxel: Self.headingVoxel))
+            }
+        }
+        let prefix = interruptedSeconds.map { "断点：刚才中断了约 \(Int($0)) 秒，" } ?? "断点："
+        if reference.count >= 500 {
+            let restarts = (headingRegistration?.restarts ?? -1) + 1
+            if restarts > 2 {
+                // 连续跳变反复重启配准会把用户冻住：放弃校准、明示
+                headingRegistration = nil
+                headingUncertainCount += 1
+                breakpointUntil = now + 20
+                breakpointText = prefix + "位置已对齐但方向没校准上，这段方向可能偏，回到断点处慢扫一遍补拼接"
+                return
+            }
+            headingRegistrationSeq += 1
+            headingRegistration = HeadingRegistration(
+                id: headingRegistrationSeq, pivot: desiredPos,
+                startTime: now, deadline: now + 8,
+                reference: reference, restarts: restarts)
+            breakpointUntil = now + 20
+            breakpointText = prefix + "方向校准中：停在断点处对着已扫过的墙面慢扫几秒，先别走远（这几秒先不收点）"
+        } else {
+            headingRegistration = nil
+            breakpointUntil = now + 20
+            breakpointText = densePoints.count >= 2000
+                ? prefix + "位置已对齐但周围没扫过、方向没法校准，这段方向可能偏，回到断点处慢扫一遍补拼接"
+                : prefix + "位置跳变已校正，回到刚才的地方慢扫一遍补拼接"
+            if densePoints.count >= 2000 { headingUncertainCount += 1 }
+        }
+    }
+
+    /// 冻结期收配准样本（不持锁调用）：0.15 秒一帧深度抽样反投影
+    /// 到暂定坐标。走太快/转太快的帧深度易糊，不收。
+    private func collectHeadingSample(frame: ARFrame,
+                                      correctedTransform: simd_float4x4,
+                                      linear: Float, angular: Float,
+                                      config: GateConfig) {
+        let now = frame.timestamp
+        lock.lock()
+        guard var pending = headingRegistration,
+              now - pending.lastSampleTime >= 0.15,
+              pending.samples.count < 9000 else { lock.unlock(); return }
+        pending.lastSampleTime = now
+        headingRegistration = pending
+        let pivot = pending.pivot
+        let pendingID = pending.id
+        lock.unlock()
+        guard linear <= config.maxLinear, angular <= config.maxAngular,
+              let depthData = frame.sceneDepth,
+              let depth = Self.copyDepth(depthData) else { return }
+        let dw = depth.width, dh = depth.height
+        let imageW = Float(CVPixelBufferGetWidth(frame.capturedImage))
+        let imageH = Float(CVPixelBufferGetHeight(frame.capturedImage))
+        let intr = frame.camera.intrinsics
+        let fx = intr.columns.0.x * Float(dw) / imageW
+        let fy = intr.columns.1.y * Float(dh) / imageH
+        let cx = intr.columns.2.x * Float(dw) / imageW
+        let cy = intr.columns.2.y * Float(dh) / imageH
+        guard fx > 0, fy > 0 else { return }
+        let stepX = max(2, dw / 64), stepY = max(2, dh / 48)
+        var fresh: [SIMD3<Float>] = []
+        var v = stepY / 2
+        while v < dh {
+            var u = stepX / 2
+            while u < dw {
+                defer { u += stepX }
+                let index = v * dw + u
+                if let confidences = depth.confidences, confidences[index] < 1 { continue }
+                let d = depth.values[index]
+                guard d.isFinite, d >= 0.3, d <= config.maxDepth else { continue }
+                let cam = SIMD3<Float>((Float(u) + 0.5 - cx) / fx * d,
+                                       -(Float(v) + 0.5 - cy) / fy * d, -d)
+                let w4 = correctedTransform * SIMD4<Float>(cam, 1.0)
+                let world = SIMD3<Float>(w4.x, w4.y, w4.z)
+                let dx = world.x - pivot.x, dz = world.z - pivot.z
+                let r2 = dx * dx + dz * dz
+                guard r2 >= 0.64, r2 <= 49,
+                      abs(world.y - pivot.y) <= 4 else { continue }
+                fresh.append(world)
+            }
+            v += stepY
+        }
+        guard !fresh.isEmpty else { return }
+        lock.lock()
+        if var current = headingRegistration, current.id == pendingID {
+            current.samples.append(contentsOf: fresh.prefix(9000 - current.samples.count))
+            headingRegistration = current
+        }
+        lock.unlock()
+    }
+
+    /// 配准打分（纯函数，后台跑）：样本绕断点 Y 轴转 deg 度后
+    /// 落入参考体素或面邻居的比例。
+    private static func headingScore(samples: [SIMD3<Float>],
+                                     reference: Set<SIMD3<Int32>>,
+                                     pivot: SIMD3<Float>, degrees: Float) -> Float {
+        let radians = degrees * Float.pi / 180
+        let c = cos(radians), s = sin(radians)
+        var hit = 0
+        for p in samples {
+            let dx = p.x - pivot.x, dz = p.z - pivot.z
+            let q = SIMD3<Float>(pivot.x + dx * c + dz * s, p.y,
+                                 pivot.z - dx * s + dz * c)
+            let k = SIMD3<Int32>(Int32((q.x / headingVoxel).rounded(.down)),
+                                 Int32((q.y / headingVoxel).rounded(.down)),
+                                 Int32((q.z / headingVoxel).rounded(.down)))
+            if reference.contains(k)
+                || reference.contains(k &+ SIMD3<Int32>(1, 0, 0))
+                || reference.contains(k &+ SIMD3<Int32>(-1, 0, 0))
+                || reference.contains(k &+ SIMD3<Int32>(0, 1, 0))
+                || reference.contains(k &+ SIMD3<Int32>(0, -1, 0))
+                || reference.contains(k &+ SIMD3<Int32>(0, 0, 1))
+                || reference.contains(k &+ SIMD3<Int32>(0, 0, -1)) {
+                hit += 1
+            }
+        }
+        return samples.isEmpty ? 0 : Float(hit) / Float(samples.count)
+    }
+
+    /// 估航向偏移（纯函数，后台跑）：返回 (通过, Δδ度, 最佳分)。
+    private static func estimateHeadingOffset(samples: [SIMD3<Float>],
+                                              reference: Set<SIMD3<Int32>>,
+                                              pivot: SIMD3<Float>)
+        -> (passed: Bool, degrees: Float, score: Float) {
+        guard samples.count >= 800, reference.count >= 500 else {
+            return (false, 0, 0)
+        }
+        // 样本封顶 3000 个参与打分（等距抽稀），后台耗时有界
+        let sampleStep = max(1, samples.count / 3000)
+        let scored = sampleStep == 1 ? samples
+            : stride(from: 0, to: samples.count, by: sampleStep).map { samples[$0] }
+        var coarse: [(degrees: Float, score: Float)] = []
+        var deg: Float = -180
+        while deg < 180 {
+            coarse.append((deg, headingScore(samples: scored, reference: reference,
+                                             pivot: pivot, degrees: deg)))
+            deg += 5
+        }
+        guard var best = coarse.max(by: { $0.score < $1.score }) else {
+            return (false, 0, 0)
+        }
+        for offset in -5...5 {
+            let candidate = best.degrees + Float(offset)
+            let score = headingScore(samples: scored, reference: reference,
+                                     pivot: pivot, degrees: candidate)
+            if score > best.score { best = (candidate, score) }
+        }
+        let second = coarse.filter {
+            abs(($0.degrees - best.degrees + 180).truncatingRemainder(dividingBy: 360) - 180) > 15
+        }.map { $0.score }.max() ?? 0
+        let score0 = headingScore(samples: scored, reference: reference,
+                                  pivot: pivot, degrees: 0)
+        let passed = best.score >= headingMinScore
+            && best.score - second >= headingMinMargin
+            && (abs(best.degrees) <= 6 || best.score >= score0 + 0.10)
+        return (passed, best.degrees, best.score)
+    }
+
+    /// 配准到期/样本够了就评估（ingestDepth 每帧调，不持锁）：
+    /// 满 3 秒且样本 >=2500 可提前评估，通过即解冻；到 8 秒截止
+    /// 或用户走远（离断点 >3.5m 且已满 2 秒）强制裁决，不过明示。
+    private func evaluateHeadingRegistrationIfDue(now: TimeInterval,
+                                                  cameraPosition: SIMD3<Float>,
+                                                  trackingNormal: Bool) {
+        lock.lock()
+        guard var pending = headingRegistration, !pending.evaluating else {
+            lock.unlock(); return
+        }
+        let elapsed = now - pending.startTime
+        let walkedAway = trackingNormal
+            && simd_distance(cameraPosition, pending.pivot) > 3.5 && elapsed >= 2
+        let due = now >= pending.deadline || walkedAway
+            || (elapsed >= 3 && pending.samples.count >= 2500
+                && now - pending.lastEvalTime >= 1)
+        guard due else { lock.unlock(); return }
+        pending.evaluating = true
+        pending.lastEvalTime = now
+        headingRegistration = pending
+        let snapshot = pending
+        let generation = dataGeneration
+        let isFinal = now >= pending.deadline || walkedAway
+        lock.unlock()
+        denseQueue.async { [weak self] in
+            guard let self else { return }
+            let result = Self.estimateHeadingOffset(
+                samples: snapshot.samples, reference: snapshot.reference,
+                pivot: snapshot.pivot)
+            self.lock.lock()
+            guard generation == self.dataGeneration,
+                  var current = self.headingRegistration,
+                  current.id == snapshot.id else { self.lock.unlock(); return }
+            if result.passed {
+                if abs(result.degrees) > 2 {
+                    // Δδ 绕断点并入校正：W' = T(pivot)·Ry(Δδ)·T(-pivot)·W
+                    let rotation = Self.yawRotation(
+                        radians: result.degrees * Float.pi / 180)
+                    let pivot = snapshot.pivot
+                    let aroundPivot = Self.makeTransform(
+                        rotation: rotation,
+                        translation: pivot - rotation * pivot)
+                    self.worldCorrection = aroundPivot * self.worldCorrection
+                }
+                self.headingRegistration = nil
+                self.headingRegisteredCount += 1
+                self.breakpointUntil = now + 20
+                self.breakpointText = abs(result.degrees) > 2
+                    ? "方向已校准（偏移 \(Int(abs(result.degrees).rounded()))°），回到断点处慢扫一遍补拼接"
+                    : "方向校准通过（没偏），继续慢扫补拼接"
+                self.demoSmoothCamera = nil
+                self.demoSmoothTime = 0
+                self.smoothedLinear = 0; self.smoothedAngular = 0
+                self.motionEstimateValid = false
+                self.previousGatePose = nil
+                self.lastAcceptedPose = nil
+            } else if isFinal {
+                self.headingRegistration = nil
+                self.headingUncertainCount += 1
+                self.breakpointUntil = now + 20
+                self.breakpointText = "方向没校准上：这段方向可能偏，回到断点处对着已扫过的墙面慢扫一遍补拼接"
+                self.lastAcceptedPose = nil
+            } else {
+                current.evaluating = false
+                self.headingRegistration = current
+            }
+            self.lock.unlock()
+        }
+    }
+
     private func gateDiagnosticsLocked() -> String {
         "关键帧：已收 \(gateAccepted) · 跟踪拒 \(gateRejectedTracking) · 太快拒 \(gateRejectedFast) · 模糊拒 \(gateRejectedBlur) · 忙丢 \(gateDroppedBusy) · 最近 \(gateLastReason)"
     }
@@ -1211,8 +1579,8 @@ final class MeshStore: ObservableObject {
         // （界面本就禁用开始扫描/照片比对，这里是存储层硬挡）
         if recoveredReadOnlyStorage { lock.unlock(); return }
         // 重定位原点跳变检测（见 worldCorrection 注释）：只跟上一个
-        // 跟踪正常的原始位姿比。校正后本帧校正位姿与上一帧重合，
-        // 速度估计/门控/分屏都不会被跳变带偏。
+        // 跟踪正常的原始位姿比。校正只对齐位置+重力、航向暂定原始
+        // 航向，随后冻结收点配准航向（applyJumpCorrectionLocked）。
         if trackingNormal {
             if let prevRaw = lastRawNormalTransform {
                 let dt = now - lastRawNormalTime
@@ -1225,36 +1593,33 @@ final class MeshStore: ObservableObject {
                 let instantJump = dt <= 0.25
                     && (disp > 0.25 + 4 * Float(dt) || angle > 25 + 200 * Float(dt))
                 // 长间隙（跟踪受限/暂停后恢复）：2026-12-18 重扫实测
-                // 8.0s 走 4.97m、10.83s 走 7.47m 是真走动（轨迹/数据集
-                // 同步缺帧、方向沿走廊连续），阈值必须留出真走动余量，
-                // 不能把真路线折回去。故 dt<=12 时位移阈值抬到
-                // 2.5+0.8dt（8s 要 >8.9m、10.83s 要 >11.2m 才校正，
-                // 上面两段都不触发）；转角在长间隙里转身是正常动作，
-                // 只在 dt<=4 时作跳变证据。
-                let gapJump = dt > 0.25 && dt <= 4
-                    && (disp > 1.2 + 0.8 * Float(dt) || angle > 50)
-                let longGapJump = dt > 4 && dt <= 12
-                    && disp > 2.5 + 0.8 * Float(dt)
-                let hugeJump = dt <= 30 && disp > 10
+                // 8.0s 走 4.97m、10.83s 走 7.47m 是真走动，位移阈值
+                // 必须留出真走动余量，不能把真路线折回去。故 dt<=12
+                // 时位移阈值抬到 2.5+0.8dt（8s 要 >8.9m 才校正）。
+                let dispJump = (dt > 0.25 && dt <= 4 && disp > 1.2 + 0.8 * Float(dt))
+                    || (dt > 4 && dt <= 12 && disp > 2.5 + 0.8 * Float(dt))
+                    || (dt <= 30 && disp > 10)
+                // 转角跳变（2026-12-24）：判定窗口放宽到 dt<=12 秒
+                // （旧 dt<=4 漏掉 4.5 秒漂移 60°），并用位置移动区分
+                // 真转身与漂移——走动中转身位置明显移动（>0.3+0.25dt，
+                // 约 0.25m/s 以上）不触发；位置钉住却转角 >50° 的，
+                // 可能是原地真转身也可能是航向漂移，触发配准由
+                // 重叠区裁决，不在这里盲抹也不盲信。
+                let angleJump = dt > 0.25 && dt <= 12 && angle > 50
+                    && disp <= 0.3 + 0.25 * Float(dt)
                 // 中断提示不设上限：旧逻辑 dt>30 秒静默无提示，长中断
                 // 恰恰最该提示补扫（2026-12-22 回放核查发现）
                 let interrupted = dt > 4
-                if interrupted {
+                if interrupted, headingRegistration == nil {
                     breakpointUntil = now + 20
                     breakpointText = "断点：刚才中断了约 \(Int(dt)) 秒，这段可能没扫上，回到断点处慢扫一遍补拼接"
                 }
-                if instantJump || gapJump || longGapJump || hugeJump {
-                    worldCorrection = worldCorrection * prevRaw * simd_inverse(rawTransform)
-                    jumpCorrectionCount += 1
-                    breakpointUntil = now + 20
-                    // 中断+跳变同时发生时两件事都说，不让跳变文案吞掉中断秒数
-                    breakpointText = interrupted
-                        ? "断点：刚才中断了约 \(Int(dt)) 秒、位置跳变已校正，回到断点处慢扫一遍补拼接"
-                        : "断点：位置跳变已校正，回到刚才的地方慢扫一遍补拼接"
-                    // 分屏平滑瞬切重置，不让 EMA 拖着横飞
-                    demoSmoothCamera = nil
-                    demoSmoothTime = 0
-                    smoothedLinear = 0; smoothedAngular = 0; motionEstimateValid = false
+                if instantJump || dispJump || angleJump {
+                    applyJumpCorrectionLocked(
+                        prevRaw: prevRaw, rawTransform: rawTransform,
+                        alignPosition: instantJump || dispJump,
+                        interruptedSeconds: interrupted ? dt : nil,
+                        now: now)
                 }
             }
             lastRawNormalTransform = rawTransform
@@ -1342,6 +1707,8 @@ final class MeshStore: ObservableObject {
         // breakpoint），断点提示的 20 秒只算跟踪正常的时间：不稳期间
         // 顺延到期，免得提示还没露面就过期被吞（2026-12-22 核查）
         if !trackingNormal, now < breakpointUntil { breakpointUntil = now + 20 }
+        // 航向配准冻结期「方向校准中」提示必须一直露面，顺延到期
+        if headingRegistration != nil { breakpointUntil = max(breakpointUntil, now + 5) }
         if !trackingNormal, now < tiltWarnUntil { tiltWarnUntil = now + 30 }
         if now < breakpointUntil { breakpointNow = breakpointText }
         if trackingNormal, mode == .room {
@@ -1445,6 +1812,24 @@ final class MeshStore: ObservableObject {
         noteScanGuidance(frame: frame, correctedTransform: correctedTransform,
                          trackingNormal: trackingNormal, linear: linear,
                          angular: angular, config: config, viewportSize: viewportSize)
+        // 航向配准冻结期：只收配准样本、不收稠密点/融合/数据集
+        // （暂定航向的点一旦合并，Δδ 落定后就拧在云里改不回来）；
+        // 网格块在 upsert 处同样挡住。评估到期在后台裁决后解冻。
+        if isHeadingRegistrationPending {
+            if trackingNormal {
+                collectHeadingSample(frame: frame,
+                                     correctedTransform: correctedTransform,
+                                     linear: linear, angular: angular,
+                                     config: config)
+            }
+            evaluateHeadingRegistrationIfDue(now: now,
+                                             cameraPosition: pose.position,
+                                             trackingNormal: trackingNormal)
+            lock.lock()
+            gateLastReason = "方向校准中"
+            lock.unlock()
+            return
+        }
         guard frame.sceneDepth != nil else { return }
 
         // 候选判断：最小间隔 + 位移/转角/时间兜底。没到候选就不计数、不做重判断。
@@ -2793,7 +3178,10 @@ final class MeshStore: ObservableObject {
         // 网格顶点进校正坐标系：anchor 原始位姿先乘当前校正变换。
         // 跳变前已归档的旧块不被 ARKit 更新、留在原坐标，正好对齐；
         // 跳变后 ARKit 更新的块原始位姿在新坐标，乘校正映射回来。
+        // 航向配准冻结期不收网格（暂定航向的块 Δδ 落定后改不回来），
+        // 解冻后 ARKit 后续更新会再送来。
         lock.lock()
+        if headingRegistration != nil { lock.unlock(); return }
         let anchorTransform = worldCorrection * anchor.transform
         lock.unlock()
         let geometry = anchor.geometry
@@ -2857,7 +3245,7 @@ final class MeshStore: ObservableObject {
             maxP = simd_max(maxP, v)
         }
         lock.lock()
-        guard !recoveredReadOnlyStorage,
+        guard !recoveredReadOnlyStorage, headingRegistration == nil,
               generation == dataGeneration, sessionEpoch == SharedARSession.shared.currentEpoch else { lock.unlock(); return }
         chunks[anchor.identifier] = MeshChunk(vertices: vertices, normals: normals, faces: indices, classifications: classifications, minP: minP, maxP: maxP)
         archivedIDs.remove(anchor.identifier)
@@ -2927,6 +3315,9 @@ final class MeshStore: ObservableObject {
         lastRawNormalTransform = nil
         lastRawNormalTime = 0
         jumpCorrectionCount = 0
+        headingRegistration = nil
+        headingRegisteredCount = 0
+        headingUncertainCount = 0
         breakpointUntil = 0; breakpointText = ""
         tiltTrail = []; tiltWarnUntil = 0
         latestCorrectedTransform = nil
@@ -2967,6 +3358,9 @@ final class MeshStore: ObservableObject {
         datasetStatusStorage = datasetRecordingStorage ? "数据集记录中：等待关键帧" : "数据集未记录"
         // 融合关键帧同步清：代数已 +1，在途旧帧入列复核时进不来
         fusionFrames.removeAll()
+        // 补洞估算层是旧坐标系的点，同步清；在途补洞凭代数存不进来
+        depthFillPointsStorage.removeAll()
+        depthFillGeneration = -1
         fusionBytes = 0
         fusionThinnedCount = 0
         fusionConfidenceSkipNoted = false
@@ -3012,6 +3406,10 @@ final class MeshStore: ObservableObject {
         }
         publishDatasetState()
         publishFusionState()
+        DispatchQueue.main.async {
+            self.depthFillPointCount = 0
+            self.depthFillStatus = "补洞估算层：未运行（设置页开启后，停扫时手动补一帧）"
+        }
         resetGeneration += 1
         refreshCounts()
     }
@@ -3077,6 +3475,492 @@ final class MeshStore: ObservableObject {
         let (vertices, normals, faces) = mergedVerticesAndFaces(includeEnvironment: true)
         let colors = withColor ? colors(for: vertices) : nil
         return (vertices, normals, faces, colors)
+    }
+}
+
+// MARK: - Depth Pro 2 补洞估算层（2026-12-24，用户定先做再补 bug）
+//
+// 依据 hidden_files/depthpro2-2026-12-24/REPORT.md：原始米制深度
+// 不过关（逐帧尺度 0.78-1.43 不可预测），只许激光锚定后补低置信区。
+// 口径写死：扫后/暂停时手动单帧（取最新融合关键帧），竖版全帧
+// 768x1024 输入；conf==2 像素深度比中位数做单参数尺度锚定；
+// 锚定残差中位 AbsRel >10% 整帧拦截（stairs-far 型失败靠这个拦）；
+// 锚定尺度偏离 1 超过 ±50% 拦截；只补 conf<2、限深 0.2-5m。
+// 补出点进独立估算层（depthFillPointsStorage）：3D 稠密档紫色叠加、
+// 计数/状态明说估算、默认导出不混入、单独导出文件头标明。
+// 绝不进 densePoints/尺寸/平面清单/融合/存档真值链。
+//
+// 模型接口假设（包还没导出，集中在 DepthPro2Config，拿到真包只改这里
+// 和下面输入组装的启发式）：
+//  1. 工程根 DepthPro2S.mlpackage，编译后 DepthPro2S.mlmodelc，
+//     查找方式同 YOLO（先 mlmodelc 后 mlpackage 现场编译）。
+//  2. 输入：竖版 768x1024 图像（BGRA pixel buffer，归一化已烘焙进
+//     图内，Swift 侧不做 /255）+ 水平焦距 f_px（768 宽口径）。
+//     输入名未知：运行时按 modelDescription 的类型/名字启发式组装
+//     （image 类型给图；名字含 f_px/focal/fx 的给焦距，multiArray
+//     或 double 都认；模型若无焦距输入就只喂图，状态里明说）。
+//  3. 输出：单通道深度 multiArray（米，float16/32/double 都认），
+//     形状 [1,1,1024,768] / [1,1024,768] / [1024,768] / NHWC
+//     [1,1024,768,1] 都认，取元素最多的那个输出。不是逆深度、
+//     不是视差；若真包口径不同，锚定尺度护栏大概率先拦截报错，
+//     不会静默补出一层错点。
+//  4. f_px 口径：竖版图水平轴对应传感器竖直轴，所以用深度内参 fy
+//     换算：f_px = fy_depth * 768 / depthHeight（fx/fy 近等，
+//     与报告传 ARKit fx 的口径差 <1%，锚定尺度会吸收）。
+enum DepthPro2Config {
+    static let modelName = "DepthPro2S"
+    static let inputWidth = 768
+    static let inputHeight = 1024
+    /// 锚定残差中位 AbsRel 上限：超了整帧不补
+    static let maxResidualMedianAbsRel: Float = 0.10
+    /// 锚定尺度（预测/激光）允许区间：偏离 1 超过 ±50% 拦截
+    static let scaleRange: ClosedRange<Float> = 0.5...1.5
+    /// 补洞限深（米）：>5m 模型远端压缩严重，报告明说不补
+    static let minDepth: Float = 0.2
+    static let maxDepth: Float = 5.0
+    /// conf==2 锚点下限：太少尺度估不稳，宁可不补
+    static let minAnchorPixels = 2000
+    /// 估算层显示色（紫）：与可信度三档绿/黄/红、真彩都分得开
+    static let displayColor = SIMD3<UInt8>(190, 90, 255)
+}
+
+extension MeshStore {
+    /// 估算层快照（3D 显示/单独导出用；代数对不上返回空，不跨扫描拼）
+    func depthFillSnapshot() -> [DepthFillPoint] {
+        lock.lock(); defer { lock.unlock() }
+        guard depthFillGeneration == dataGeneration else { return [] }
+        return depthFillPointsStorage
+    }
+
+    func clearDepthFill() {
+        lock.lock()
+        depthFillPointsStorage.removeAll()
+        depthFillGeneration = -1
+        lock.unlock()
+        DispatchQueue.main.async {
+            self.depthFillPointCount = 0
+            self.depthFillStatus = "补洞估算层：已清除"
+        }
+    }
+
+    /// 手动补一帧（设置页按钮调）：单飞；扫描中不跑（和实时扫描抢
+    /// ANE/GPU 还会让位姿/关键帧对不上，补洞定位就是扫后单帧）。
+    func runDepthFill() {
+        guard !SharedARSession.shared.isScanningNow else {
+            setDepthFillStatus("补洞：先停止扫描再补（扫后单帧，不和实时扫描抢算力）")
+            return
+        }
+        lock.lock()
+        guard !depthFillRunning else { lock.unlock(); return }
+        depthFillRunning = true
+        let generation = dataGeneration
+        lock.unlock()
+        DispatchQueue.main.async {
+            self.depthFillBusy = true
+            self.depthFillStatus = "补洞：正在用最新关键帧推理（单帧，期间别开始扫描）…"
+        }
+        depthFillQueue.async { [weak self] in
+            self?.performDepthFill(generation: generation)
+        }
+    }
+
+    private func setDepthFillStatus(_ text: String) {
+        DispatchQueue.main.async { self.depthFillStatus = text }
+    }
+
+    /// 收尾：清 busy、发状态；points 非 nil 时整层替换（成功才替换，
+    /// 拦截/失败保留旧层并在状态里明说，不假装补了）。
+    private func finishDepthFill(generation: Int, points: [DepthFillPoint]?,
+                                 status: String) {
+        lock.lock()
+        depthFillRunning = false
+        var stored = false
+        if let points, generation == dataGeneration {
+            depthFillPointsStorage = points
+            depthFillGeneration = generation
+            stored = true
+        }
+        let count = depthFillGeneration == dataGeneration
+            ? depthFillPointsStorage.count : 0
+        lock.unlock()
+        DispatchQueue.main.async {
+            self.depthFillBusy = false
+            self.depthFillPointCount = count
+            self.depthFillStatus = (points != nil && !stored)
+                ? "补洞：扫描数据已变，本次结果已丢弃" : status
+        }
+    }
+
+    private static func residentMemoryMB() -> Double {
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<mach_task_basic_info>.size / MemoryLayout<integer_t>.size)
+        let result = withUnsafeMutablePointer(to: &info) { pointer in
+            pointer.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO),
+                          $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return -1 }
+        return Double(info.resident_size) / (1024 * 1024)
+    }
+
+    /// 懒加载模型（同 YOLO 双查找）。只在 depthFillQueue 上调。
+    private func loadDepthFillModel() -> MLModel? {
+        if let depthFillModelStorage { return depthFillModelStorage }
+        let config = MLModelConfiguration()
+        // 补洞时已停扫，GPU 空着；全开换单帧速度（真机验发热/内存）
+        config.computeUnits = .cpuAndGPU // 官方导出包建议，ANE 大尺寸可能建不起来
+        var url = Bundle.main.url(forResource: DepthPro2Config.modelName,
+                                  withExtension: "mlmodelc")
+        if url == nil, let package = Bundle.main.url(
+            forResource: DepthPro2Config.modelName, withExtension: "mlpackage") {
+            url = try? MLModel.compileModel(at: package)
+        }
+        guard let url,
+              let model = try? MLModel(contentsOf: url, configuration: config)
+        else { return nil }
+        depthFillModelStorage = model
+        return model
+    }
+    private static func median(_ values: [Float]) -> Float {
+        guard !values.isEmpty else { return .nan }
+        let sorted = values.sorted()
+        let mid = sorted.count / 2
+        return sorted.count % 2 == 1
+            ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
+    }
+
+    /// 融合关键帧照片（传感器横版 JPEG）顺时针转正、缩放成模型输入
+    /// 竖版 768x1024 BGRA。转正口径同 YOLO/报告（传感器横图顺时针
+    /// 90 度正立）；融合图长边 <=1280 且不裁剪，宽高比与 3:4 一致，
+    /// 缩放不拉伸。返回的 buffer 同时当补出点的取色源。
+    private static func portraitInputBuffer(from frame: FusionKeyframe)
+        -> CVPixelBuffer? {
+        guard let image = UIImage(data: frame.imageJPEG),
+              let cgImage = image.cgImage else { return nil }
+        var ciImage = CIImage(cgImage: cgImage)
+        if cgImage.width > cgImage.height {
+            ciImage = ciImage.oriented(.right)
+        }
+        let extent = ciImage.extent
+        guard extent.width > 0, extent.height > 0,
+              extent.width.isFinite, extent.height.isFinite else { return nil }
+        let scaled = ciImage
+            .transformed(by: CGAffineTransform(translationX: -extent.origin.x,
+                                               y: -extent.origin.y))
+            .transformed(by: CGAffineTransform(
+                scaleX: CGFloat(DepthPro2Config.inputWidth) / extent.width,
+                y: CGFloat(DepthPro2Config.inputHeight) / extent.height))
+        let canvas = CGRect(x: 0, y: 0, width: DepthPro2Config.inputWidth,
+                            height: DepthPro2Config.inputHeight)
+        var buffer: CVPixelBuffer?
+        let attributes: [CFString: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as [CFString: Any],
+        ]
+        guard CVPixelBufferCreate(kCFAllocatorDefault,
+                                  DepthPro2Config.inputWidth,
+                                  DepthPro2Config.inputHeight,
+                                  kCVPixelFormatType_32BGRA,
+                                  attributes as CFDictionary, &buffer)
+                == kCVReturnSuccess, let buffer else { return nil }
+        CIContext(options: [.cacheIntermediates: false])
+            .render(scaled.cropped(to: canvas), to: buffer)
+        return buffer
+    }
+
+    /// 组装模型输入：官方导出包输入 frame 为 FLOAT16 NCHW
+    /// (1,3,1024,768) RGB [0,1]，归一化在图内；fx 不进包，
+    /// 包外公式 depth = f_px / (768 * inverse_depth) 用。
+    private static func makeInputs(model: MLModel, buffer: CVPixelBuffer,
+                                   focalPixels: Float)
+        -> (provider: MLFeatureProvider, focalProvided: Bool)? {
+        let w = DepthPro2Config.inputWidth, h = DepthPro2Config.inputHeight
+        guard let array = try? MLMultiArray(
+            shape: [1, 3, NSNumber(value: h), NSNumber(value: w)],
+            dataType: .float16) else { return nil }
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+        let plane = w * h
+        let ptr = array.dataPointer.bindMemory(to: Float16.self, capacity: 3 * plane)
+        for y in 0..<h {
+            let row = base.advanced(by: y * rowBytes)
+                .bindMemory(to: UInt8.self, capacity: w * 4)
+            for x in 0..<w {
+                let i = y * w + x
+                ptr[i] = Float16(Float(row[x * 4 + 2]) / 255)           // R
+                ptr[plane + i] = Float16(Float(row[x * 4 + 1]) / 255)   // G
+                ptr[2 * plane + i] = Float16(Float(row[x * 4]) / 255)   // B
+            }
+        }
+        let name = model.modelDescription.inputDescriptionsByName.keys.first ?? "frame"
+        guard let provider = try? MLDictionaryFeatureProvider(
+            dictionary: [name: MLFeatureValue(multiArray: array)])
+        else { return nil }
+        return (provider, true)
+    }
+
+    /// 从输出里挑深度图：元素最多的 multiArray，末两维（或 NHWC 的
+    /// 中间两维）是 HxW。读成紧凑 [Float]（行优先，左上原点）。
+    private static func readDepthOutput(_ output: MLFeatureProvider, focalPixels: Float)
+        -> (values: [Float], width: Int, height: Int)? {
+        var best: MLMultiArray?
+        var bestCount = 0
+        for name in output.featureNames {
+            guard let array = output.featureValue(for: name)?.multiArrayValue
+            else { continue }
+            let count = array.shape.reduce(1) { $0 * $1.intValue }
+            if count > bestCount { bestCount = count; best = array }
+        }
+        guard let array = best else { return nil }
+        let dims = array.shape.map { $0.intValue }
+        let strides = array.strides.map { $0.intValue }
+        guard dims.count >= 2, strides.count == dims.count else { return nil }
+        // NHWC 单通道 [1,H,W,1] 与 NCHW [1,1,H,W] / [H,W] 分开认
+        let hDim: Int, wDim: Int
+        if dims.count >= 3, dims[dims.count - 1] == 1, dims[dims.count - 3] > 1 {
+            hDim = dims.count - 3; wDim = dims.count - 2
+        } else {
+            hDim = dims.count - 2; wDim = dims.count - 1
+        }
+        let height = dims[hDim], width = dims[wDim]
+        guard width >= 64, height >= 64 else { return nil }
+        var values = [Float](repeating: .nan, count: width * height)
+        let hStride = strides[hDim], wStride = strides[wDim]
+        switch array.dataType {
+        case .float32:
+            let pointer = array.dataPointer.bindMemory(
+                to: Float.self, capacity: bestCount)
+            for y in 0..<height {
+                for x in 0..<width {
+                    values[y * width + x] = pointer[y * hStride + x * wStride]
+                }
+            }
+        case .float16:
+            let pointer = array.dataPointer.bindMemory(
+                to: Float16.self, capacity: bestCount)
+            for y in 0..<height {
+                for x in 0..<width {
+                    values[y * width + x] = Float(pointer[y * hStride + x * wStride])
+                }
+            }
+        case .double:
+            let pointer = array.dataPointer.bindMemory(
+                to: Double.self, capacity: bestCount)
+            for y in 0..<height {
+                for x in 0..<width {
+                    values[y * width + x] = Float(pointer[y * hStride + x * wStride])
+                }
+            }
+        default:
+            return nil
+        }
+        // 输出是焦距归一化逆深度：depth = f_px / (768 * inverse_depth)
+        for i in values.indices {
+            let inv = values[i]
+            values[i] = (inv.isFinite && inv > 0)
+                ? focalPixels / (Float(DepthPro2Config.inputWidth) * inv) : .nan
+        }
+        return (values, width, height)
+    }
+
+    /// 预测深度双线性采样（竖版归一化坐标，左上原点）
+    private static func sampleDepth(_ depth: (values: [Float], width: Int, height: Int),
+                                    portraitX: Float, portraitY: Float) -> Float {
+        let fx = min(max(portraitX * Float(depth.width) - 0.5, 0),
+                     Float(depth.width - 1))
+        let fy = min(max(portraitY * Float(depth.height) - 0.5, 0),
+                     Float(depth.height - 1))
+        let x0 = Int(fx), y0 = Int(fy)
+        let x1 = min(x0 + 1, depth.width - 1), y1 = min(y0 + 1, depth.height - 1)
+        let tx = fx - Float(x0), ty = fy - Float(y0)
+        let v00 = depth.values[y0 * depth.width + x0]
+        let v10 = depth.values[y0 * depth.width + x1]
+        let v01 = depth.values[y1 * depth.width + x0]
+        let v11 = depth.values[y1 * depth.width + x1]
+        return (v00 * (1 - tx) + v10 * tx) * (1 - ty)
+            + (v01 * (1 - tx) + v11 * tx) * ty
+    }
+
+    private func performDepthFill(generation: Int) {
+        let started = CFAbsoluteTimeGetCurrent()
+        let memoryBefore = Self.residentMemoryMB()
+        func elapsedText(inference: Double?) -> String {
+            let total = CFAbsoluteTimeGetCurrent() - started
+            let memoryAfter = Self.residentMemoryMB()
+            var text = String(format: "总耗时 %.1f 秒", total)
+            if let inference {
+                text += String(format: "（推理 %.1f 秒）", inference)
+            }
+            if memoryBefore >= 0, memoryAfter >= 0 {
+                text += String(format: " · 内存 %.0f→%.0fMB（+%.0fMB）",
+                               memoryBefore, memoryAfter,
+                               max(0, memoryAfter - memoryBefore))
+            }
+            return text
+        }
+        func fail(_ message: String, inference: Double? = nil) {
+            let kept = depthFillSnapshot().count
+            finishDepthFill(generation: generation, points: nil,
+                            status: message + " · " + elapsedText(inference: inference)
+                                + (kept > 0 ? " · 旧估算层保留 \(kept) 点" : ""))
+        }
+
+        // 等在途深度处理跑完，最新关键帧才完整（同保存/开 3D 页口径）
+        waitForPendingDepthProcessing()
+        guard currentGeneration == generation else {
+            fail("补洞：扫描数据已变，本次已取消"); return
+        }
+        guard let frame = fusionSnapshot().last else {
+            fail("补洞：还没有融合关键帧，先扫一圈再补"); return
+        }
+        guard frame.depthWidth > 0, frame.depthHeight > 0,
+              frame.depths.count == frame.depthWidth * frame.depthHeight,
+              frame.confidences.count == frame.depths.count,
+              frame.fx > 0, frame.fy > 0 else {
+            fail("补洞：最新关键帧深度数据不完整，已取消"); return
+        }
+        guard let model = loadDepthFillModel() else {
+            fail("补洞：模型 \(DepthPro2Config.modelName) 未找到或加载失败"
+                 + "（确认 .mlpackage 已放工程根并登记进工程）")
+            return
+        }
+        guard let buffer = Self.portraitInputBuffer(from: frame) else {
+            fail("补洞：关键帧照片解码失败，已取消"); return
+        }
+        // 竖版水平焦距：传感器竖直焦距 fy 换算到 768 宽（见假设 4）
+        let focalPixels = frame.fy * Float(DepthPro2Config.inputWidth)
+            / Float(frame.depthHeight)
+        guard let inputs = Self.makeInputs(model: model, buffer: buffer,
+                                           focalPixels: focalPixels) else {
+            fail("补洞：模型输入组装失败（找不到图像输入，核对导出接口）")
+            return
+        }
+        let inferenceStarted = CFAbsoluteTimeGetCurrent()
+        let output: MLFeatureProvider
+        do {
+            output = try model.prediction(from: inputs.provider)
+        } catch {
+            fail("补洞：推理失败：\(error.localizedDescription)",
+                 inference: CFAbsoluteTimeGetCurrent() - inferenceStarted)
+            return
+        }
+        let inferenceSeconds = CFAbsoluteTimeGetCurrent() - inferenceStarted
+        guard let predicted = Self.readDepthOutput(output, focalPixels: focalPixels) else {
+            fail("补洞：模型输出认不出深度图（核对输出形状/类型）",
+                 inference: inferenceSeconds)
+            return
+        }
+
+        // 预测采样到激光深度网格：传感器归一化 (xs,ys) -> 竖版
+        // (1-ys, xs)，与 YOLO 坐标链/报告转正口径一致
+        let dw = frame.depthWidth, dh = frame.depthHeight
+        var predGrid = [Float](repeating: .nan, count: dw * dh)
+        for v in 0..<dh {
+            let portraitX = 1 - (Float(v) + 0.5) / Float(dh)
+            for u in 0..<dw {
+                let portraitY = (Float(u) + 0.5) / Float(dw)
+                predGrid[v * dw + u] = Self.sampleDepth(
+                    predicted, portraitX: portraitX, portraitY: portraitY)
+            }
+        }
+
+        // 激光锚定：conf==2 且激光在限深内的像素，深度比中位数定尺度
+        var ratios: [Float] = []
+        var anchorPairs: [(pred: Float, laser: Float)] = []
+        ratios.reserveCapacity(dw * dh / 2)
+        for index in 0..<(dw * dh) where frame.confidences[index] >= 2 {
+            let laser = frame.depths[index]
+            let pred = predGrid[index]
+            guard laser.isFinite, pred.isFinite, pred > 0,
+                  laser >= DepthPro2Config.minDepth,
+                  laser <= DepthPro2Config.maxDepth else { continue }
+            ratios.append(pred / laser)
+            anchorPairs.append((pred, laser))
+        }
+        guard anchorPairs.count >= DepthPro2Config.minAnchorPixels else {
+            fail("补洞拦截：高置信锚点只有 \(anchorPairs.count) 个"
+                 + "（需 ≥\(DepthPro2Config.minAnchorPixels)），尺度估不稳，未补",
+                 inference: inferenceSeconds)
+            return
+        }
+        let scale = Self.median(ratios)
+        guard scale.isFinite, DepthPro2Config.scaleRange.contains(scale) else {
+            fail(String(format: "补洞拦截：锚定尺度 %.2f 偏离 1 超过 ±50%%，"
+                                + "这帧模型尺度异常，未补", scale),
+                 inference: inferenceSeconds)
+            return
+        }
+        let residuals = anchorPairs.map { abs($0.pred / scale - $0.laser) / $0.laser }
+        let residualMedian = Self.median(residuals)
+        guard residualMedian.isFinite,
+              residualMedian <= DepthPro2Config.maxResidualMedianAbsRel else {
+            fail(String(format: "补洞拦截：锚定残差中位 %.1f%% 超过 10%%，"
+                                + "这帧形状对不上激光，未补",
+                        residualMedian * 100),
+                 inference: inferenceSeconds)
+            return
+        }
+
+        // 补 conf<2 区：锚定深度限深内才出点，反投影用关键帧内参/位姿
+        // （与稠密点云同一公式）；颜色取模型输入图同位置真彩
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        let colorBase = CVPixelBufferGetBaseAddress(buffer)
+        let colorRowBytes = CVPixelBufferGetBytesPerRow(buffer)
+        var points: [DepthFillPoint] = []
+        var filledConf0 = 0, filledConf1 = 0
+        for v in 0..<dh {
+            for u in 0..<dw {
+                let index = v * dw + u
+                let confidence = frame.confidences[index]
+                guard confidence < 2 else { continue }
+                let depth = predGrid[index] / scale
+                guard depth.isFinite,
+                      depth >= DepthPro2Config.minDepth,
+                      depth <= DepthPro2Config.maxDepth else { continue }
+                let cam = SIMD3<Float>(
+                    (Float(u) + 0.5 - frame.cx) / frame.fx * depth,
+                    -(Float(v) + 0.5 - frame.cy) / frame.fy * depth,
+                    -depth)
+                let world4 = frame.transform * SIMD4<Float>(cam, 1)
+                var color = SIMD3<UInt8>(190, 90, 255)
+                if let colorBase {
+                    let px = min(DepthPro2Config.inputWidth - 1,
+                                 Int((1 - (Float(v) + 0.5) / Float(dh))
+                                     * Float(DepthPro2Config.inputWidth)))
+                    let py = min(DepthPro2Config.inputHeight - 1,
+                                 Int((Float(u) + 0.5) / Float(dw)
+                                     * Float(DepthPro2Config.inputHeight)))
+                    let offset = py * colorRowBytes + px * 4
+                    let bytes = colorBase.advanced(by: offset)
+                        .assumingMemoryBound(to: UInt8.self)
+                    color = SIMD3<UInt8>(bytes[2], bytes[1], bytes[0])
+                }
+                points.append(DepthFillPoint(
+                    position: SIMD3<Float>(world4.x, world4.y, world4.z),
+                    color: color, confidence: confidence))
+                if confidence == 0 { filledConf0 += 1 } else { filledConf1 += 1 }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
+        guard !points.isEmpty else {
+            fail("补洞：这帧低置信区没有可补的点（限深 5m 内），未补",
+                 inference: inferenceSeconds)
+            return
+        }
+        var status = "补洞估算层：\(points.count) 点"
+            + "（conf0 \(filledConf0) · conf1 \(filledConf1)）"
+            + String(format: " · 锚定尺度 %.2f · 残差中位 %.1f%%",
+                     scale, residualMedian * 100)
+            + " · 锚点 \(anchorPairs.count) 个"
+        if !inputs.focalProvided {
+            status += " · 模型无焦距输入（按无 f_px 包跑）"
+        }
+        status += " · " + elapsedText(inference: inferenceSeconds)
+        status += " · 估算层不进尺寸/默认导出，3D 稠密档紫色显示"
+        finishDepthFill(generation: generation, points: points, status: status)
     }
 }
 

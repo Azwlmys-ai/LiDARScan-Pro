@@ -71,7 +71,7 @@ enum Exporters {
                 return (url, nil)
             }
             let url = FileManager.default.temporaryDirectory.appendingPathComponent("scan-dense-\(stamp0).xyz")
-            try writeXYZ(vertices: dense.vertices, to: url)
+            try writeXYZ(vertices: dense.vertices, colors: withColor ? dense.colors : nil, to: url)
             return (url, nil)
         }
         // 不过滤环境：扫物件按分类砍墙地天花板会把模型砍成悬空碎片
@@ -87,7 +87,7 @@ enum Exporters {
         // OBJ 没写颜色、USDZ 是深青单色（AR Quick Look 不读顶点色），
         // 这三种取了色也用不上，还白白扫一遍颜色缓存/渲染最新帧。
         // 颜色走扫描中攒的缓存（按位置查），不是只拿最后一帧现算
-        let colors: [SIMD3<UInt8>]? = (format == .ply && withColor)
+        let colors: [SIMD3<UInt8>]? = ((format == .ply || format == .xyz || format == .obj) && withColor)
             ? meshStore.colors(for: vertices) : nil
         let grayRatio: Int? = colors.map { list in
             guard !list.isEmpty else { return 0 }
@@ -114,11 +114,11 @@ enum Exporters {
             return (url, nil)
         case .xyz:
             let url = dir.appendingPathComponent("scan-\(stamp).xyz")
-            try writeXYZ(vertices: vertices, to: url)
+            try writeXYZ(vertices: vertices, colors: colors, to: url)
             return (url, nil)
         case .obj:
             let url = dir.appendingPathComponent("scan-\(stamp).obj")
-            try writeOBJ(vertices: vertices, faces: faces, to: url)
+            try writeOBJ(vertices: vertices, normals: normals, faces: faces, colors: colors, to: url)
             return (url, nil)
         case .usdz:
             let url = dir.appendingPathComponent("scan-\(stamp).usdz")
@@ -131,6 +131,53 @@ enum Exporters {
             return try exportZUp(format: format, meshStore: meshStore,
                                  withColor: withColor, stamp: stamp)
         }
+    }
+
+    /// Depth Pro 2 补洞估算层单独导出（2026-12-24）：默认导出
+    /// （PLY/XYZ/E57/CAD 包等）一律不混入估算点；要拿估算层只能走
+    /// 这里，文件名带 depthfill-estimated，文件头 comment 明说估算、
+    /// 非实测、勿用于尺寸，并多一列 scalar_confidence（原激光
+    /// 置信度 0/1，conf0 补出质量明显更差，见补洞报告）。
+    static func exportDepthFillPLY(meshStore: MeshStore) throws -> URL {
+        let points = meshStore.depthFillSnapshot()
+        guard !points.isEmpty else {
+            throw NSError(domain: "LiDARScan", code: 210,
+                          userInfo: [NSLocalizedDescriptionKey:
+                                        "还没有补洞估算层，先在设置页补一帧"])
+        }
+        let stamp = ISO8601DateFormatter().string(from: Date())
+            .replacingOccurrences(of: ":", with: "")
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("scan-depthfill-estimated-\(stamp).ply")
+        var data = Data()
+        data.reserveCapacity(points.count * 20 + 512)
+        func append(_ s: String) { data.append(contentsOf: s.utf8) }
+        append("ply\nformat binary_little_endian 1.0\n")
+        append("comment ESTIMATED layer: Depth Pro 2 depth completion, "
+               + "laser-anchored scale; NOT measured points, "
+               + "do not use for dimensions\n")
+        append("comment scalar_confidence: original LiDAR confidence "
+               + "(0 low / 1 medium); filled where confidence < 2, depth <= 5m\n")
+        append("comment scalar_distance: meters from AR world origin "
+               + "(0,0,0); not capture range\n")
+        append("element vertex \(points.count)\n")
+        append("property float x\nproperty float y\nproperty float z\n")
+        append("property uchar red\nproperty uchar green\nproperty uchar blue\n")
+        append("property float scalar_distance\n")
+        append("property uchar scalar_confidence\n")
+        append("end_header\n")
+        for point in points {
+            let v = point.position
+            let c = point.color
+            appendLE32(v.x.bitPattern, to: &data)
+            appendLE32(v.y.bitPattern, to: &data)
+            appendLE32(v.z.bitPattern, to: &data)
+            data.append(c.x); data.append(c.y); data.append(c.z)
+            appendLE32(distanceFromOrigin(v).bitPattern, to: &data)
+            data.append(point.confidence)
+        }
+        try data.write(to: url)
+        return url
     }
 
     /// 距 AR 世界原点 (0,0,0) 的欧氏距离（米）。这是会话原点
@@ -177,22 +224,18 @@ enum Exporters {
         }
     }
 
-    /// PLY ASCII 1.0：element vertex N / property x y z [+ r g b]
-    /// + scalar_distance（float，距 AR 世界原点的米数；scalar_ 前缀
-    /// 是 CloudCompare 认标量场的口径，别的读取器不认也只是多一列）。
-    /// 标量放颜色之后：只认 x y z r g b 前几列的老读取器不受影响；
-    /// 「导出带颜色」关时标量照写。所有 PLY 出口共用这一份
-    /// （原始/清理/距离着色/已保存扫描/照片叠加包），口径不漂移。
-    /// B5：不再用 String += 拼几十万行（平方级变慢），逐行把 UTF-8 追加进预分配的 Data；
-    /// 数字仍用 "\(v.x)" 插值（坐标和原来一字不差，输出格式不变）。
-    // fileprivate（原 private）：同文件的 SavedScanStore.exportPLY 复用这一份 PLY 写法，
-    // 不另抄一遍，免得两处格式漂移；文件外仍看不到。
+    /// PLY binary_little_endian 1.0（2026-12-24 由 ASCII 改二进制：
+    /// 98 万点 49MB -> 约 19MB，第三方加载快得多；CloudCompare/
+    /// MeshLab/Blender/Open3D 均认）。element vertex N / float x y z
+    /// [+ uchar r g b] + float scalar_distance（距 AR 世界原点米数，
+    /// scalar_ 前缀是 CloudCompare 认标量场的口径）。标量放颜色之后；
+    /// 「导出带颜色」关时标量照写。所有 PLY 出口共用这一份。
+    // fileprivate：同文件的 SavedScanStore.exportPLY 复用，不另抄。
     fileprivate static func writePLY(vertices: [SIMD3<Float>], colors: [SIMD3<UInt8>]?, to url: URL) throws {
         var data = Data()
-        data.reserveCapacity(vertices.count * 44 + 384)
+        data.reserveCapacity(vertices.count * (colors == nil ? 16 : 19) + 384)
         func append(_ s: String) { data.append(contentsOf: s.utf8) }
-        append("ply\nformat ascii 1.0\n")
-        // 口径写进文件本身：收文件的人不用猜这列是什么、单位是什么
+        append("ply\nformat binary_little_endian 1.0\n")
         append("comment scalar_distance: meters from AR world origin (0,0,0); not capture range\n")
         append("element vertex \(vertices.count)\n")
         append("property float x\nproperty float y\nproperty float z\n")
@@ -202,51 +245,122 @@ enum Exporters {
         append("property float scalar_distance\n")
         append("end_header\n")
         for (i, v) in vertices.enumerated() {
-            let d = distanceFromOrigin(v)
+            appendLE32(v.x.bitPattern, to: &data)
+            appendLE32(v.y.bitPattern, to: &data)
+            appendLE32(v.z.bitPattern, to: &data)
             if let c = colors?[i] {
-                append("\(v.x) \(v.y) \(v.z) \(c.x) \(c.y) \(c.z) \(d)\n")
+                data.append(c.x); data.append(c.y); data.append(c.z)
+            }
+            appendLE32(distanceFromOrigin(v).bitPattern, to: &data)
+        }
+        try data.write(to: url)
+    }
+
+    /// XYZ：带颜色时 6 列 "x y z r g b"（XYZRGB，CloudCompare/MeshLab
+    /// 认；2026-12-24 补色，此前只有坐标），无色 3 列。无文件头可写
+    /// 口径，列数本身即口径。
+    private static func writeXYZ(vertices: [SIMD3<Float>], colors: [SIMD3<UInt8>]?, to url: URL) throws {
+        var data = Data()
+        data.reserveCapacity(vertices.count * (colors == nil ? 24 : 36))
+        for (i, v) in vertices.enumerated() {
+            if let c = colors?[i] {
+                data.append(contentsOf: "\(v.x) \(v.y) \(v.z) \(c.x) \(c.y) \(c.z)\n".utf8)
             } else {
-                append("\(v.x) \(v.y) \(v.z) \(d)\n")
+                data.append(contentsOf: "\(v.x) \(v.y) \(v.z)\n".utf8)
             }
         }
         try data.write(to: url)
     }
 
-    /// XYZ：每行一个点 "x y z"（B5：同 PLY，改 Data 追加，数字格式不变）。
-    private static func writeXYZ(vertices: [SIMD3<Float>], to url: URL) throws {
-        var data = Data()
-        data.reserveCapacity(vertices.count * 24)
-        for v in vertices {
-            data.append(contentsOf: "\(v.x) \(v.y) \(v.z)\n".utf8)
+    /// 网格面过滤（OBJ/USDZ 共用，2026-12-24）：ARKit 粗网格偶有
+    /// 跨空拉长的桥接面（边长数米），把包围盒撑到点云外、形状看着
+    /// 外扩。边长 >0.75 米的面丢弃并压缩顶点；正常网格三角边约
+    /// 厘米级，不受影响。丢面数返回供文件头明示。注意这治不了
+    /// 网格本身比稠密点云范围大的部分（网格是另一套重建），尺寸
+    /// 仍以点云为准，文件头写明。
+    private static func filteredMesh(vertices: [SIMD3<Float>], normals: [SIMD3<Float>],
+                                     faces: [UInt32], colors: [SIMD3<UInt8>]?)
+        -> (vertices: [SIMD3<Float>], normals: [SIMD3<Float>], faces: [UInt32],
+            colors: [SIMD3<UInt8>]?, droppedFaces: Int) {
+        let colors = (colors?.count == vertices.count) ? colors : nil
+        var keptFaces: [UInt32] = []
+        keptFaces.reserveCapacity(faces.count)
+        var dropped = 0
+        let maxEdge2: Float = 0.75 * 0.75
+        for f in stride(from: 0, to: faces.count - 2, by: 3) {
+            let a = Int(faces[f]), b = Int(faces[f + 1]), c = Int(faces[f + 2])
+            guard a < vertices.count, b < vertices.count, c < vertices.count else {
+                dropped += 1; continue
+            }
+            let va = vertices[a], vb = vertices[b], vc = vertices[c]
+            func edge2(_ p: SIMD3<Float>, _ q: SIMD3<Float>) -> Float {
+                let d = p - q; return simd_dot(d, d)
+            }
+            if edge2(va, vb) > maxEdge2 || edge2(vb, vc) > maxEdge2 || edge2(vc, va) > maxEdge2 {
+                dropped += 1; continue
+            }
+            keptFaces.append(contentsOf: [faces[f], faces[f + 1], faces[f + 2]])
         }
-        try data.write(to: url)
+        // 压缩未被任何面引用的顶点
+        var remap: [UInt32: UInt32] = [:]
+        var outV: [SIMD3<Float>] = []; var outN: [SIMD3<Float>] = []
+        var outC: [SIMD3<UInt8>]? = colors == nil ? nil : []
+        var outF: [UInt32] = []; outF.reserveCapacity(keptFaces.count)
+        for idx in keptFaces {
+            if let mapped = remap[idx] {
+                outF.append(mapped)
+            } else {
+                let mapped = UInt32(outV.count)
+                remap[idx] = mapped
+                outV.append(vertices[Int(idx)])
+                if Int(idx) < normals.count { outN.append(normals[Int(idx)]) }
+                if colors != nil { outC?.append(colors![Int(idx)]) }
+                outF.append(mapped)
+            }
+        }
+        if outN.count != outV.count { outN = [] }
+        return (outV, outN, outF, outC, dropped)
     }
 
-    /// OBJ：顶点 + 三角面，走 ModelIO 的 MDLAsset 导出（系统自带，不用第三方库）。
-    /// 注意：MDLMesh / MDLSubmesh 要的是 MDLMeshBuffer，不是 MTLBuffer；
-    /// 用 MetalKit 的 MTKMeshBufferAllocator 从 Data 建 MDLMeshBuffer。
-    private static func writeOBJ(vertices: [SIMD3<Float>], faces: [UInt32], to url: URL) throws {
-        guard let device = MTLCreateSystemDefaultDevice() else {
+    /// OBJ（2026-12-24 改手写）：v 行带 0-1 顶点色（带颜色开关开时；
+    /// 此前走 ModelIO 无色灰模）、vn 法线、f 用 v//vn。坐标 AR 世界
+    /// Y-up 米，与稠密 PLY 同坐标系。网格是 ARKit 粗重建、范围可
+    /// 大于稠密点云，只能看形状，量尺寸用点云，文件头明示。
+    private static func writeOBJ(vertices: [SIMD3<Float>], normals: [SIMD3<Float>],
+                                 faces: [UInt32], colors: [SIMD3<UInt8>]?, to url: URL) throws {
+        let mesh = filteredMesh(vertices: vertices, normals: normals, faces: faces, colors: colors)
+        guard !mesh.vertices.isEmpty, mesh.faces.count >= 3 else {
             throw NSError(domain: "LiDARScan", code: 4,
-                          userInfo: [NSLocalizedDescriptionKey: "没找到 Metal 设备"])
+                          userInfo: [NSLocalizedDescriptionKey: "网格过滤后没有可导出的面，先扫一圈再导 OBJ"])
         }
-        let allocator = MTKMeshBufferAllocator(device: device)
-        let vertexData = vertices.withUnsafeBytes { Data($0) }
-        let indexData = faces.withUnsafeBytes { Data($0) }
-        let vertexBuffer = allocator.newBuffer(with: vertexData, type: .vertex)
-        let indexBuffer = allocator.newBuffer(with: indexData, type: .index)
-        let vertexDescriptor = MDLVertexDescriptor()
-        vertexDescriptor.attributes[0] = MDLVertexAttribute(name: MDLVertexAttributePosition,
-                                                            format: .float3, offset: 0, bufferIndex: 0)
-        vertexDescriptor.layouts[0] = MDLVertexBufferLayout(stride: MemoryLayout<SIMD3<Float>>.stride)
-        let mesh = MDLMesh(vertexBuffer: vertexBuffer, vertexCount: vertices.count,
-                           descriptor: vertexDescriptor, submeshes: [
-                            MDLSubmesh(indexBuffer: indexBuffer, indexCount: faces.count,
-                                       indexType: .uint32, geometryType: .triangles, material: nil)
-                           ])
-        let asset = MDLAsset()
-        asset.add(mesh)
-        try asset.export(to: url)
+        var data = Data()
+        data.reserveCapacity(mesh.vertices.count * 80 + mesh.faces.count * 8)
+        data.append(contentsOf: ("# LiDARScan OBJ mesh: ARKit coarse mesh, Y-up meters, "
+            + "vertex colors when enabled; mesh extent may exceed dense point cloud, "
+            + "do not measure dimensions from mesh\n"
+            + "# dropped \(mesh.droppedFaces) stretched faces (edge > 0.75m)\n").utf8)
+        for (i, v) in mesh.vertices.enumerated() {
+            if let c = mesh.colors?[i] {
+                data.append(contentsOf: "v \(v.x) \(v.y) \(v.z) \(Float(c.x) / 255) \(Float(c.y) / 255) \(Float(c.z) / 255)\n".utf8)
+            } else {
+                data.append(contentsOf: "v \(v.x) \(v.y) \(v.z)\n".utf8)
+            }
+        }
+        let hasNormals = mesh.normals.count == mesh.vertices.count
+        if hasNormals {
+            for n in mesh.normals {
+                data.append(contentsOf: "vn \(n.x) \(n.y) \(n.z)\n".utf8)
+            }
+        }
+        for f in stride(from: 0, to: mesh.faces.count, by: 3) {
+            let a = mesh.faces[f] + 1, b = mesh.faces[f + 1] + 1, c = mesh.faces[f + 2] + 1
+            if hasNormals {
+                data.append(contentsOf: "f \(a)//\(a) \(b)//\(b) \(c)//\(c)\n".utf8)
+            } else {
+                data.append(contentsOf: "f \(a) \(b) \(c)\n".utf8)
+            }
+        }
+        try data.write(to: url)
     }
 
     /// 精细模型 OBJ（2026-12-15 第 6 项）：手写文本，不走 ModelIO（那个不带
@@ -296,6 +410,15 @@ enum Exporters {
     /// 深青在白背景和 AR 实景里都拉得开对比，带法线保留 lambert 立体感。
     private static func writeUSDZ(vertices: [SIMD3<Float>], normals: [SIMD3<Float>],
                                   faces: [UInt32], colors: [SIMD3<UInt8>]?, to url: URL) throws {
+        // 先滤跨空桥接面（同 OBJ，2026-12-24），再居中贴地
+        let filtered = filteredMesh(vertices: vertices, normals: normals, faces: faces, colors: colors)
+        let vertices = filtered.vertices
+        let normals = filtered.normals
+        let faces = filtered.faces
+        guard !vertices.isEmpty, faces.count >= 3 else {
+            throw NSError(domain: "LiDARScan", code: 5,
+                          userInfo: [NSLocalizedDescriptionKey: "网格过滤后没有可导出的面，先扫一圈再导 USDZ"])
+        }
         // ① 居中贴地
         var minP = vertices[0], maxP = vertices[0]
         for v in vertices {
@@ -356,10 +479,55 @@ enum Exporters {
         }
     }
 
+    /// 轨迹导出过滤（2026-12-24）：跟踪失效段位置飞出（实测单步
+    /// 跳 13.79 米）会带偏第三方回放/配准。速度门限 3 米/秒（步行
+    /// 爬楼远低于此）；被拒点不更新锚点，失效后真实位置若已走远，
+    /// 连续 3 个互相自洽的点重新接纳为新段，不整段误杀。原始采样
+    /// 不动，只过滤导出。JSON 同口径。
+    private static func filteredTrajectory(_ samples: [TrajectorySample]) -> [TrajectorySample] {
+        var kept: [TrajectorySample] = []
+        var pending: [TrajectorySample] = []
+        func plausible(from a: TrajectorySample, to b: TrajectorySample) -> Bool {
+            let dt = max(b.timestamp - a.timestamp, 0.001)
+            let d = b.position - a.position
+            return simd_length(d) <= max(1.0, Float(3.0 * dt))
+        }
+        for s in samples {
+            guard s.position.x.isFinite, s.position.y.isFinite, s.position.z.isFinite else { continue }
+            if let last = kept.last, pending.isEmpty {
+                if plausible(from: last, to: s) { kept.append(s) } else { pending = [s] }
+            } else if let lastPending = pending.last {
+                if plausible(from: lastPending, to: s) {
+                    pending.append(s)
+                    if pending.count >= 3 {
+                        // 新段自洽：但若与旧锚点其实接得上（飞出后回来），
+                        // pending 首点是飞出点，不能整段接纳——只在新段
+                        // 末点与旧锚点仍不 plausible 时才认新段
+                        if let last = kept.last, plausible(from: last, to: s) {
+                            kept.append(s)
+                        } else {
+                            kept.append(contentsOf: pending)
+                        }
+                        pending = []
+                    }
+                } else if let last = kept.last, plausible(from: last, to: s) {
+                    pending = []
+                    kept.append(s)
+                } else {
+                    pending = [s]
+                }
+            } else {
+                kept.append(s)
+            }
+        }
+        return kept
+    }
+
     /// TUM：每行 "timestamp tx ty tz qx qy qz qw"（evo / CloudCompare 可读）
     /// 注意：String(format:) 必须指定 en_US_POSIX，否则部分语言环境下小数点会写成逗号
     private static func writeTUM(samples: [TrajectorySample], to url: URL) throws {
         let locale = Locale(identifier: "en_US_POSIX")
+        let samples = filteredTrajectory(samples)
         var text = ""
         text.reserveCapacity(samples.count * 64)
         for s in samples {
@@ -373,7 +541,7 @@ enum Exporters {
 
     /// JSON：同结构数组 [{timestamp, position:[x,y,z], quaternion:[x,y,z,w]}]
     private static func writeTrajectoryJSON(samples: [TrajectorySample], to url: URL) throws {
-        let array: [[String: Any]] = samples.map { s in
+        let array: [[String: Any]] = filteredTrajectory(samples).map { s in
             let q = s.quaternion.vector
             return [
                 "timestamp": s.timestamp,
@@ -1269,7 +1437,7 @@ enum Exporters {
     /// 中转（该位模式多为非规格化数，有被冲刷成 0 的风险）
     private static func writePCD(points: [SIMD3<Float>], colors: [SIMD3<UInt8>]?, to url: URL) throws {
         let n = points.count
-        let fields = colors == nil ? "x y z intensity" : "x y z intensity rgb"
+        let fields = colors == nil ? "x y z scalar_distance" : "x y z scalar_distance rgb"
         let size = colors == nil ? "4 4 4 4" : "4 4 4 4 4"
         let typeLine = colors == nil ? "F F F F" : "F F F F F"
         let count = colors == nil ? "1 1 1 1" : "1 1 1 1 1"
@@ -1278,6 +1446,7 @@ enum Exporters {
         // 头逐行拆开写：长字符串 + 链会让 Swift 类型检查超时（2026-12-13 实测）
         let headerLines: [String] = [
             "# .PCD v0.7 - Point Cloud Data file format\n",
+            "# scalar_distance: meters from AR world origin (0,0,0); not reflectance\n",
             "VERSION 0.7\n",
             "FIELDS \(fields)\n",
             "SIZE \(size)\n",
@@ -1519,11 +1688,19 @@ enum Exporters {
             }
             let key = COLMAPCameraKey(width: frame.imageWidth, height: frame.imageHeight,
                                       fx: fx, fy: fy, cx: cx, cy: cy)
+            // 内参逐帧微抖（对焦呼吸）曾致每图一相机（987 个）。
+            // 容差聚类：同尺寸且 fx/fy/cx/cy 各差 <=2 像素共用相机，
+            // 代表值取首帧，引入误差 <=2 像素（<0.15%），README 明示；
+            // 超容差仍新开相机，不静默大改内参（2026-12-24）。
             let cameraID: Int
-            if let existing = cameraIDs[key] {
-                cameraID = existing
+            if let existing = cameraRows.first(where: {
+                $0.key.width == key.width && $0.key.height == key.height
+                    && abs($0.key.fx - key.fx) <= 2.0 && abs($0.key.fy - key.fy) <= 2.0
+                    && abs($0.key.cx - key.cx) <= 2.0 && abs($0.key.cy - key.cy) <= 2.0
+            }) {
+                cameraID = existing.id
             } else {
-                cameraID = cameraIDs.count + 1
+                cameraID = cameraRows.count + 1
                 cameraIDs[key] = cameraID
                 cameraRows.append((cameraID, key))
             }
@@ -1653,7 +1830,10 @@ enum Exporters {
         "  Scale is metric (ARKit/LiDAR), not up-to-scale SfM.",
         "",
         "Cameras",
-        "  PINHOLE with the ARKit capturedImage intrinsics (fx fy cx cy), unchanged.",
+        "  PINHOLE with the ARKit capturedImage intrinsics (fx fy cx cy). Frames whose",
+        "  intrinsics differ by at most 2 px share one camera (representative = first",
+        "  frame of the cluster), so values may differ from a frame's raw intrinsics",
+        "  by up to 2 px; refine intrinsics downstream if that matters.",
         "  No distortion coefficients: ARKit does not provide them, so this model",
         "  assumes a pure pinhole. Whatever correction Apple may or may not apply",
         "  internally is undocumented; expect possible small residual lens",

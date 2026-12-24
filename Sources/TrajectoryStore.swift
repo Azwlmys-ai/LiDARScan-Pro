@@ -87,6 +87,14 @@ final class TrajectoryStore: ObservableObject {
     /// 已保存 AR 打开期间的临时挂起：只挡采样，不改用户偏好/开关；
     /// 关掉存档或打开失败就恢复，下次真扫描按偏好继续记。
     private var suspendedForSavedScan = false
+    /// 跟踪失效缺口（2026-12-24）：失效期间只记缺口、不记原始位置
+    /// （旧逻辑把原点重置后的假位置记进轨迹，回放轨迹飞出去）。
+    /// 缺口在 samples 里表现为时间不连续，回放按断段画。
+    private var trackingGapCountStorage = 0
+    private var inTrackingGap = false
+    var trackingGapCount: Int {
+        lock.lock(); defer { lock.unlock() }; return trackingGapCountStorage
+    }
     /// 崩溃恢复的只读态（2026-12-14）：恢复的轨迹是旧坐标系的，
     /// 不采样新点、手动开记录也不许把恢复轨迹清掉；reset() 解除。
     private var recoveredReadOnly = false
@@ -125,6 +133,8 @@ final class TrajectoryStore: ObservableObject {
         lock.lock()
         samples.removeAll()
         lastSampleTime = 0
+        trackingGapCountStorage = 0
+        inTrackingGap = false
         // 下一帧相机位置记为原点（扫描起点为原点）
         pendingOriginCapture = true
         mirroredRecording = true
@@ -172,6 +182,16 @@ final class TrajectoryStore: ObservableObject {
         lock.lock()
         defer { lock.unlock() }
         guard mirroredRecording, !suspendedForSavedScan, !recoveredReadOnly else { return }
+        // 跟踪失效只记缺口：不采样、不定原点，恢复后第一帧立即采样，
+        // samples 时间不连续即缺口（回放断段、展示飞行按间隔断段）
+        guard frame.camera.trackingState == .normal else {
+            if !inTrackingGap {
+                inTrackingGap = true
+                trackingGapCountStorage += 1
+            }
+            return
+        }
+        inTrackingGap = false
         let cfg = mirroredSettings
         let now = frame.timestamp
         if let interval = cfg.sampleInterval.seconds {
@@ -201,15 +221,15 @@ final class TrajectoryStore: ObservableObject {
             quaternion = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
         }
         // 世界坐标原样记（减起点之前）：中途重置原点只影响相对位置，
-        // 世界坐标和点云永远同一坐标系，展示模式靠它对齐。跟踪不正常时
-        // 位置照记（和相对位置同口径，飞行时按间隔/跳变断段），但朝向
-        // 标无效；关了记录朝向四元数是恒等，同样无效。坐标不是有限数
+        // 世界坐标和点云永远同一坐标系，展示模式靠它对齐。跟踪失效
+        // 已在入口只记缺口不采样（2026-12-24），到这里跟踪必正常；
+        // 关了记录朝向四元数是恒等，朝向标无效。坐标不是有限数
         // 就记 nil（相对位置那时同样是坏数，保存层本来就会整份拒绝）。
         let world = SIMD3<Float>(relative.columns.3.x, relative.columns.3.y, relative.columns.3.z)
         samples.append(TrajectorySample(
             timestamp: now, position: position, quaternion: quaternion,
             worldPosition: (world.x.isFinite && world.y.isFinite && world.z.isFinite) ? world : nil,
-            orientationValid: cfg.recordOrientation && frame.camera.trackingState == .normal))
+            orientationValid: cfg.recordOrientation))
         lastSampleTime = now
         let count = samples.count
         DispatchQueue.main.async {
@@ -230,6 +250,8 @@ final class TrajectoryStore: ObservableObject {
         recoveredReadOnly = false
         samples.removeAll()
         lastSampleTime = 0
+        trackingGapCountStorage = 0
+        inTrackingGap = false
         // 清空后下一次采样重新定原点（否则新轨迹还相对旧原点，会整体偏移）
         pendingOriginCapture = true
         lock.unlock()
@@ -1285,9 +1307,11 @@ private enum AutoMapBuilder {
         return out
     }
 
-    /// 跟踪跳变/长间断：断段，不连假直线（揭示和金线都按段画）
+    /// 跟踪跳变/失效缺口：断段，不连假直线（揭示和金线都按段画）。
+    /// 失效期间只记缺口（2026-12-24），samples 时间差 >2 秒即缺口
+    /// （正常采样间隔最长 1 秒），断段阈值随之从 15 秒收到 2 秒。
     private static func isBreak(_ a: AutoMapPose, _ b: AutoMapPose) -> Bool {
-        hypot(b.x - a.x, b.z - a.z) > 2.5 || abs(b.y - a.y) > 1.5 || b.t - a.t > 15.0
+        hypot(b.x - a.x, b.z - a.z) > 2.5 || abs(b.y - a.y) > 1.5 || b.t - a.t > 2.0
     }
 
     /// 一层预渲染成一张等角图：炭灰地面（色块微差 + 板缝 +

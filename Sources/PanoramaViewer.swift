@@ -2,6 +2,7 @@ import Combine
 import CoreImage
 import Foundation
 import MetalKit
+import PhotosUI
 import SceneKit
 import simd
 import SwiftUI
@@ -389,6 +390,10 @@ private struct GaussianSplatPrototypeModel {
     let statsText: String
     /// 训练口径一行（优化前后误差/没训练的原因），界面单独显示
     let trainingText: String
+    /// SHARP 单图模型：原照片机位（Y-up 坐标）与竖直视场，
+    /// 打开即原视角；本机高斯为 nil，走包围盒取景
+    var initialEye: SIMD3<Float>? = nil
+    var initialFovRadians: Float? = nil
 }
 
 /// 构建/训练期间的 CPU 工作高斯（训完摊成 GaussianSplat）
@@ -1335,7 +1340,7 @@ private enum GaussianSplatBuilder {
     }
 
     /// 稳健包围盒：每轴 1%-99% 百分位，孤点不把取景撑爆
-    private static func robustBounds(_ pts: [SIMD3<Float>]) -> (SIMD3<Float>, SIMD3<Float>) {
+    static func robustBounds(_ pts: [SIMD3<Float>]) -> (SIMD3<Float>, SIMD3<Float>) {
         guard !pts.isEmpty else { return (.zero, SIMD3<Float>(repeating: 1)) }
         let step = max(1, pts.count / 30000)
         let sample = stride(from: 0, to: pts.count, by: step).map { pts[$0] }
@@ -2017,6 +2022,8 @@ private struct GaussianSplatMetalView: UIViewRepresentable {
         weak var view: MTKView?
         private let center: SIMD3<Float>
         private let sceneRadius: Float
+        private let initialEye: SIMD3<Float>?
+        private let initialFovRadians: Float?
         private var inside: Bool
         private var lastResetToken: Int
         private var yaw: Float = 0.7
@@ -2027,6 +2034,8 @@ private struct GaussianSplatMetalView: UIViewRepresentable {
         init(model: GaussianSplatPrototypeModel, inside: Bool, resetToken: Int) {
             center = (model.minP + model.maxP) * 0.5
             sceneRadius = max(simd_length(model.maxP - model.minP) * 0.5, 0.15)
+            initialEye = model.initialEye
+            initialFovRadians = model.initialFovRadians
             self.inside = inside
             lastResetToken = resetToken
             target = (model.minP + model.maxP) * 0.5
@@ -2035,6 +2044,15 @@ private struct GaussianSplatMetalView: UIViewRepresentable {
         }
 
         private func resetCamera() {
+            // SHARP：回到原照片机位（眼在 initialEye、看向场景中心
+            // 深度处），yaw/pitch 归零后轨道拖动从原视角起步
+            if let eye0 = initialEye {
+                target = SIMD3<Float>(eye0.x, eye0.y, center.z)
+                yaw = 0
+                pitch = 0
+                distance = max(abs(center.z - eye0.z), 0.3)
+                return
+            }
             target = center
             yaw = 0.7
             if inside {
@@ -2080,7 +2098,8 @@ private struct GaussianSplatMetalView: UIViewRepresentable {
             cameraSent = true
             renderer?.setCamera(GaussianSplatRenderer.Camera(
                 eye: eye, target: target,
-                fovRadians: (inside ? 70 : 60) * Float.pi / 180,
+                fovRadians: initialFovRadians
+                    ?? (inside ? 70 : 60) * Float.pi / 180,
                 zNear: 0.01,
                 zFar: distance + sceneRadius * 4 + 10))
         }
@@ -2117,5 +2136,484 @@ private struct GaussianSplatMetalView: UIViewRepresentable {
             resetCamera()
             sendCamera()
         }
+    }
+}
+
+// MARK: - SHARP 离线增强（2026-12-24）
+//
+// 选一张照片上传云端 agent-host 跑苹果 SHARP，瘦身约 20 万高斯
+// PLY 回手机，用上面的 Metal 高斯渲染器看。云端是试用机
+// （2027-03-15 到期），只是离线增强：断了扫描本体照常。
+// 坐标：SHARP 是相机系（x 右、y 下、z 前），转 Y-up
+// (x,-y,-z) 后原机位在原点看 -z，打开即照片视角。
+// 内置地址/令牌/示例任务在装机版注入，源码原件留空，
+// 设置页可改（隧道重启地址会变）。
+
+enum SharpConfig {
+    static let defaultServerURL = "" // SHARP_BUILD_URL
+    static let defaultToken = "" // SHARP_BUILD_TOKEN
+    static let defaultJobID = "" // SHARP_BUILD_JOB
+
+    static var serverURL: String {
+        let stored = UserDefaults.standard.string(forKey: "sharp.serverURL") ?? ""
+        let value = stored.trimmingCharacters(in: .whitespacesAndNewlines)
+        let chosen = value.isEmpty ? defaultServerURL : value
+        return chosen.hasSuffix("/") ? String(chosen.dropLast()) : chosen
+    }
+
+    static var token: String {
+        let stored = UserDefaults.standard.string(forKey: "sharp.token") ?? ""
+        let value = stored.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? defaultToken : value
+    }
+
+    static var lastJobID: String {
+        get {
+            let stored = UserDefaults.standard.string(forKey: "sharp.lastJobID") ?? ""
+            return stored.isEmpty ? defaultJobID : stored
+        }
+        set { UserDefaults.standard.set(newValue, forKey: "sharp.lastJobID") }
+    }
+}
+
+private enum SharpError: LocalizedError {
+    case notConfigured
+    case http(Int, String)
+    case badResponse(String)
+    case failed(String)
+    case timeout
+
+    var errorDescription: String? {
+        switch self {
+        case .notConfigured:
+            return "SHARP 服务器还没配：到设置页填服务器地址和访问令牌"
+        case .http(let code, let body):
+            return "服务器返回 \(code)\(body.isEmpty ? "" : "：\(body)")"
+        case .badResponse(let why):
+            return "服务器响应看不懂：\(why)"
+        case .failed(let why):
+            return "云端生成失败：\(why)"
+        case .timeout:
+            return "等太久了（25 分钟）：云端可能还在跑，稍后点「看上次结果」"
+        }
+    }
+}
+
+private enum SharpClient {
+    private static func request(_ path: String, method: String = "GET",
+                                body: Data? = nil,
+                                contentType: String? = nil) throws -> URLRequest {
+        let base = SharpConfig.serverURL
+        guard !base.isEmpty, let url = URL(string: base + path) else {
+            throw SharpError.notConfigured
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.timeoutInterval = 120
+        if !SharpConfig.token.isEmpty {
+            req.setValue("Bearer \(SharpConfig.token)",
+                         forHTTPHeaderField: "Authorization")
+        }
+        if let body { req.httpBody = body }
+        if let contentType {
+            req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        }
+        return req
+    }
+
+    private static func send(_ req: URLRequest) async throws -> Data {
+        let (data, response) = try await URLSession.shared.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw SharpError.badResponse("不是 HTTP 响应")
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            let text = String(data: data.prefix(300), encoding: .utf8) ?? ""
+            throw SharpError.http(http.statusCode, text)
+        }
+        return data
+    }
+
+    private static func jsonObject(_ data: Data) throws -> [String: Any] {
+        guard let obj = try? JSONSerialization.jsonObject(with: data),
+              let dict = obj as? [String: Any] else {
+            throw SharpError.badResponse("不是 JSON 对象")
+        }
+        return dict
+    }
+
+    static func upload(jpeg: Data) async throws -> String {
+        let req = try request("/jobs", method: "POST", body: jpeg,
+                              contentType: "image/jpeg")
+        let dict = try jsonObject(try await send(req))
+        for key in ["id", "job_id", "jobId"] {
+            if let id = dict[key] as? String, !id.isEmpty { return id }
+        }
+        throw SharpError.badResponse("上传响应里没有任务 id")
+    }
+
+    static func status(jobID: String) async throws -> (status: String, error: String) {
+        let req = try request("/jobs/\(jobID)")
+        let dict = try jsonObject(try await send(req))
+        let status = (dict["status"] as? String)
+            ?? (dict["state"] as? String) ?? ""
+        let error = (dict["error"] as? String)
+            ?? (dict["message"] as? String) ?? ""
+        return (status.lowercased(), error)
+    }
+
+    static func downloadResult(jobID: String) async throws -> Data {
+        let req = try request("/jobs/\(jobID)/result")
+        let data = try await send(req)
+        guard data.count > 100,
+              String(data: data.prefix(3), encoding: .utf8) == "ply" else {
+            throw SharpError.badResponse("结果不是 PLY 文件（\(data.count) 字节）")
+        }
+        return data
+    }
+}
+
+/// SHARP 瘦身 PLY 解析（二进制小端）：vertex 字段
+/// x y z f_dc_0..2 opacity(logit) scale_0..2(log) rot_0..3(wxyz)，
+/// 外加 intrinsic/image_size 元数据元素。转 Y-up 后摊成渲染器
+/// 的 GaussianSplat；球谐只有直流项，方向系数补 0。
+private enum SharpPLYParser {
+    private struct Element {
+        let name: String
+        let count: Int
+        let properties: [(name: String, type: String)]
+        var stride: Int { properties.reduce(0) { $0 + typeSize($1.type) } }
+    }
+
+    private static func typeSize(_ type: String) -> Int {
+        switch type {
+        case "char", "uchar", "int8", "uint8": return 1
+        case "short", "ushort", "int16", "uint16": return 2
+        case "int", "uint", "int32", "uint32", "float", "float32": return 4
+        case "double", "float64": return 8
+        default: return 0
+        }
+    }
+
+    static func parse(_ data: Data) throws -> GaussianSplatPrototypeModel {
+        guard let headerEnd = data.range(of: Data("end_header".utf8)),
+              let newline = data.range(of: Data("\n".utf8),
+                                       in: headerEnd.upperBound..<data.count)
+        else { throw SharpError.badResponse("PLY 头不完整") }
+        let headerText = String(data: data[..<headerEnd.lowerBound],
+                                encoding: .utf8) ?? ""
+        guard headerText.contains("binary_little_endian") else {
+            throw SharpError.badResponse("PLY 不是二进制小端")
+        }
+        var elements: [Element] = []
+        for line in headerText.split(separator: "\n") {
+            let parts = line.split(separator: " ").map(String.init)
+            if parts.count == 3, parts[0] == "element",
+               let count = Int(parts[2]) {
+                elements.append(Element(name: parts[1], count: count,
+                                        properties: []))
+            } else if parts.count == 3, parts[0] == "property",
+                      !elements.isEmpty {
+                let last = elements.removeLast()
+                elements.append(Element(
+                    name: last.name, count: last.count,
+                    properties: last.properties + [(parts[2], parts[1])]))
+            } else if parts.first == "property", parts.contains("list") {
+                throw SharpError.badResponse("PLY 含 list 属性，解析不了")
+            }
+        }
+        guard let vertex = elements.first(where: { $0.name == "vertex" }),
+              vertex.count > 0 else {
+            throw SharpError.badResponse("PLY 里没有 vertex")
+        }
+        var offsets: [String: Int] = [:]
+        var cursor = newline.upperBound
+        for element in elements {
+            offsets[element.name] = cursor
+            cursor += element.count * element.stride
+        }
+        guard cursor <= data.count else {
+            throw SharpError.badResponse("PLY 数据截断")
+        }
+        var fieldOffset: [String: Int] = [:]
+        var acc = 0
+        for prop in vertex.properties {
+            fieldOffset[prop.name] = acc
+            acc += typeSize(prop.type)
+        }
+        for required in ["x", "y", "z", "f_dc_0", "opacity",
+                         "scale_0", "rot_0"] where fieldOffset[required] == nil {
+            throw SharpError.badResponse("PLY 缺字段 \(required)")
+        }
+
+        // 元数据：内参 fy + 图像高 -> 竖直视场（读不到就用 60 度）
+        var fov: Float = 60 * .pi / 180
+        if let intr = elements.first(where: { $0.name == "intrinsic" }),
+           let img = elements.first(where: { $0.name == "image_size" }),
+           let intrOff = offsets["intrinsic"], let imgOff = offsets["image_size"],
+           intr.count >= 9, img.count >= 2 {
+            let fy = readFloat(data, intrOff + 4 * 4)
+            let height = readInt(data, imgOff + 4)
+            if fy > 10, height > 10 {
+                fov = min(max(2 * atan(Float(height) / (2 * fy)),
+                              20 * .pi / 180), 100 * .pi / 180)
+            }
+        }
+
+        let stride = vertex.stride
+        let base = offsets["vertex"] ?? 0
+        let step = max(1, vertex.count / 450_000)
+        var splats: [GaussianSplat] = []
+        splats.reserveCapacity(min(vertex.count, 450_000))
+        var positions: [SIMD3<Float>] = []
+        positions.reserveCapacity(splats.capacity)
+        func field(_ i: Int, _ name: String) -> Float {
+            guard let off = fieldOffset[name] else { return 0 }
+            return readFloat(data, base + i * stride + off)
+        }
+        var i = 0
+        while i < vertex.count {
+            defer { i += step }
+            let x = field(i, "x"), y = field(i, "y"), z = field(i, "z")
+            guard x.isFinite, y.isFinite, z.isFinite,
+                  z > 0.05, z < 100 else { continue }
+            let opacity = 1 / (1 + exp(-field(i, "opacity")))
+            guard opacity.isFinite, opacity > 0.02 else { continue }
+            func sigma(_ name: String) -> Float {
+                let s = exp(field(i, name))
+                return s.isFinite ? min(max(s, 0.0005), 0.5) : 0.005
+            }
+            // 相机系 -> Y-up：(x,-y,-z)；四元数共轭同变换
+            // (w,x,y,z) -> (w,x,-y,-z)
+            var q = SIMD4<Float>(field(i, "rot_0"), field(i, "rot_1"),
+                                 -field(i, "rot_2"), -field(i, "rot_3"))
+            let qLen = simd_length(q)
+            q = qLen > 1e-6 ? q / qLen : SIMD4<Float>(1, 0, 0, 0)
+            let pos = SIMD3<Float>(x, -y, -z)
+            positions.append(pos)
+            splats.append(GaussianSplat(
+                positionOpacity: SIMD4<Float>(pos.x, pos.y, pos.z,
+                                              min(opacity, 0.99)),
+                scale: SIMD4<Float>(sigma("scale_0"), sigma("scale_1"),
+                                    sigma("scale_2"), 0),
+                rotation: q,
+                dc: SIMD4<Float>(field(i, "f_dc_0"), field(i, "f_dc_1"),
+                                 field(i, "f_dc_2"), 0),
+                shR: .zero, shG: .zero, shB: .zero))
+        }
+        guard splats.count >= 100 else {
+            throw SharpError.badResponse("PLY 有效高斯太少（\(splats.count)）")
+        }
+        let (minP, maxP) = GaussianSplatBuilder.robustBounds(positions)
+        return GaussianSplatPrototypeModel(
+            generation: 0, splats: splats, minP: minP, maxP: maxP,
+            scanMode: .object,
+            statsText: "SHARP 高斯 \(splats.count) 个（单图生成，瘦身回手机）",
+            trainingText: "单图推断：边缘和遮挡后是猜的，不替代激光实测",
+            initialEye: .zero, initialFovRadians: fov)
+    }
+
+    private static func readFloat(_ data: Data, _ offset: Int) -> Float {
+        guard offset + 4 <= data.count else { return 0 }
+        return data.withUnsafeBytes { raw in
+            raw.loadUnaligned(fromByteOffset: offset, as: Float.self)
+        }
+    }
+
+    private static func readInt(_ data: Data, _ offset: Int) -> Int {
+        guard offset + 4 <= data.count else { return 0 }
+        return data.withUnsafeBytes { raw in
+            Int(raw.loadUnaligned(fromByteOffset: offset, as: Int32.self))
+        }
+    }
+}
+
+private final class SharpController: ObservableObject {
+    @Published var model: GaussianSplatPrototypeModel?
+    @Published var busy = false
+    @Published var status = ""
+    private var task: Task<Void, Never>?
+
+    /// 进页自动看上次结果（没有就只显示说明，不自动上传）
+    func loadLastIfNeeded() {
+        guard model == nil, !busy else { return }
+        let jobID = SharpConfig.lastJobID
+        guard !jobID.isEmpty, !SharpConfig.serverURL.isEmpty else { return }
+        resume(jobID: jobID, announce: "正在取上次的 SHARP 结果…")
+    }
+
+    func start(jpeg: Data) {
+        guard !busy else { return }
+        busy = true
+        status = "正在上传照片（\(jpeg.count / 1024) KB）…"
+        task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let jobID = try await SharpClient.upload(jpeg: jpeg)
+                SharpConfig.lastJobID = jobID
+                self.status = "已上传，云端生成中（约7分钟，可先关页稍后看上次结果）…"
+                try await self.pollAndLoad(jobID: jobID)
+            } catch is CancellationError {
+                self.status = "已停止等待；云端任务可能还在跑，稍后点「看上次结果」"
+            } catch {
+                self.status = (error as? LocalizedError)?.errorDescription
+                    ?? "失败：\(error.localizedDescription)"
+            }
+            self.busy = false
+        }
+    }
+
+    func resume(jobID: String, announce: String) {
+        guard !busy else { return }
+        busy = true
+        status = announce
+        task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                try await self.pollAndLoad(jobID: jobID)
+            } catch is CancellationError {
+                self.status = "已停止等待"
+            } catch {
+                self.status = (error as? LocalizedError)?.errorDescription
+                    ?? "失败：\(error.localizedDescription)"
+            }
+            self.busy = false
+        }
+    }
+
+    func cancel() { task?.cancel() }
+
+    @MainActor private func pollAndLoad(jobID: String) async throws {
+        let deadline = Date().addingTimeInterval(25 * 60)
+        let started = Date()
+        while true {
+            let (state, error) = try await SharpClient.status(jobID: jobID)
+            switch state {
+            case "done", "completed", "complete", "success", "succeeded":
+                status = "生成完成，正在下载高斯（约11MB）…"
+                let data = try await SharpClient.downloadResult(jobID: jobID)
+                status = "正在解析高斯…"
+                let parsed = try await Task.detached(priority: .userInitiated) {
+                    try SharpPLYParser.parse(data)
+                }.value
+                model = parsed
+                status = parsed.statsText
+                return
+            case "failed", "error", "cancelled", "canceled":
+                throw SharpError.failed(error.isEmpty ? state : error)
+            default:
+                if Date() > deadline { throw SharpError.timeout }
+                let waited = Int(Date().timeIntervalSince(started))
+                status = "云端生成中（\(state.isEmpty ? "排队" : state)，"
+                    + "已等 \(waited / 60) 分 \(waited % 60) 秒，约7分钟）…"
+                try await Task.sleep(nanoseconds: 5_000_000_000)
+            }
+        }
+    }
+}
+
+/// SHARP 增强页：选照片 -> 上传云端 -> 瘦身高斯回手机渲染。
+/// 不碰扫描数据；结果只存本页内存。
+struct SharpEnhanceView: View {
+    @StateObject private var controller = SharpController()
+    @State private var pickedItem: PhotosPickerItem?
+    @State private var sizeScale = 1.5
+    @State private var opacityScale = 1.0
+    @State private var resetToken = 0
+    @State private var metalUnavailable = false
+
+    var body: some View {
+        VStack(spacing: 10) {
+            if let model = controller.model, !metalUnavailable {
+                GaussianSplatMetalView(model: model, sizeScale: Float(sizeScale),
+                                       opacityScale: Float(opacityScale),
+                                       insideView: false, resetToken: resetToken,
+                                       onUnavailable: { metalUnavailable = true })
+                    .id(model.id)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Spacer()
+                Image(systemName: "wand.and.stars").font(.largeTitle)
+                    .foregroundColor(.secondary)
+                Text(metalUnavailable
+                     ? "这台设备上 Metal 渲染建不起来，SHARP 高斯显示不了；扫描本体不受影响。"
+                     : "选一张照片上传云端 SHARP，单图生成 3D 高斯，瘦身到约20万个回手机看，打开就是照片视角，拖动可看邻近角度。云端约7分钟一张；边缘和遮挡后是推断猜的，不替代激光实测。")
+                    .font(.footnote).foregroundColor(.secondary)
+                    .multilineTextAlignment(.center).padding(.horizontal)
+                Spacer()
+            }
+            if controller.model != nil, !metalUnavailable {
+                HStack(spacing: 8) {
+                    Text("点大小").font(.footnote).foregroundColor(.secondary)
+                    Slider(value: $sizeScale, in: 0.4...2.5)
+                    Text(String(format: "%.2f×", sizeScale))
+                        .font(.footnote).foregroundColor(.secondary)
+                        .frame(width: 48, alignment: .trailing)
+                }
+                HStack(spacing: 8) {
+                    Text("单指转 · 双指移 · 捏合缩放 · 双击回原视角")
+                        .font(.caption2).foregroundColor(.secondary)
+                    Spacer()
+                    Button("回原视角") { resetToken += 1 }
+                        .buttonStyle(.bordered)
+                }
+            }
+            if controller.busy {
+                ProgressView()
+                Text(controller.status).font(.footnote)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                Button("停止等待", role: .destructive) { controller.cancel() }
+            } else {
+                if !controller.status.isEmpty {
+                    Text(controller.status).font(.footnote)
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                HStack(spacing: 12) {
+                    PhotosPicker(selection: $pickedItem, matching: .images) {
+                        Label("选照片生成", systemImage: "photo.badge.plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    if !SharpConfig.lastJobID.isEmpty {
+                        Button("看上次结果") {
+                            metalUnavailable = false
+                            controller.resume(
+                                jobID: SharpConfig.lastJobID,
+                                announce: "正在取上次的 SHARP 结果…")
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal)
+        .padding(.bottom, 8)
+        .onAppear { controller.loadLastIfNeeded() }
+        .onChange(of: pickedItem) { _, item in
+            guard let item else { return }
+            Task {
+                guard let data = try? await item.loadTransferable(type: Data.self),
+                      let jpeg = Self.prepareJPEG(data) else {
+                    controller.status = "这张照片读不出来，换一张试试"
+                    return
+                }
+                metalUnavailable = false
+                controller.start(jpeg: jpeg)
+            }
+        }
+    }
+
+    /// 扶正方向 + 长边压到 1920 + JPEG：上传快，SHARP 够用
+    private static func prepareJPEG(_ data: Data) -> Data? {
+        guard let image = UIImage(data: data) else { return nil }
+        let longEdge = max(image.size.width, image.size.height)
+        let scale = longEdge > 1920 ? 1920 / longEdge : 1
+        let size = CGSize(width: image.size.width * scale,
+                          height: image.size.height * scale)
+        let renderer = UIGraphicsImageRenderer(size: size)
+        let upright = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
+        return upright.jpegData(compressionQuality: 0.85)
     }
 }

@@ -28,6 +28,8 @@ struct ContentView: View {
     /// 演示分屏（宣传片）：默认关；标记只存会话内坐标，不入档不识别
     @State private var demoSplit = AppPreferences.demoSplit
     @State private var confidenceColoring = AppPreferences.confidenceColoring
+    /// Depth Pro 2 补洞开关（默认关，入口只在设置页，主页不加格子）
+    @State private var depthFill = AppPreferences.depthFill
     @State private var demoMarkers: [SIMD3<Float>] = []
     @State private var miniMapCollapsed = false
     @State private var shareURLs: [URL] = []
@@ -42,6 +44,7 @@ struct ContentView: View {
     @State private var showAROverlay = false
     @State private var showPhotoModeling = false
     @State private var showGaussian = false
+    @State private var showSharp = false
     @State private var history: [ScanRecord] = []
     /// 正在后台导出（B5）：导出期间相关按钮禁用，状态文字显示导出中
     @State private var isExporting = false
@@ -105,7 +108,7 @@ struct ContentView: View {
     private var scanPageVisible: Bool {
         selectedTab == 0 && !showSettings && !showRoutePlanner && !showPhotoMatch
             && !showReplay && !showModelViewer && !showPanorama && !showAROverlay
-            && !showPhotoModeling && !showGaussian
+            && !showPhotoModeling && !showGaussian && !showSharp
             && !showShare && presentedSavedScan == nil && presentedFusionScan == nil
     }
     /// HUD 闸门（第一批）：扫描页自己在扫且真可见才开。唯一 delegate 在
@@ -161,7 +164,9 @@ struct ContentView: View {
                              trajectoryRecording: trajectoryRecordingBinding,
                              datasetRecording: datasetRecordingBinding,
                              isScanDataLocked: isScanDataLocked,
-                             confidenceBinding: $confidenceColoring)
+                             confidenceBinding: $confidenceColoring,
+                             depthFillBinding: $depthFill,
+                             isScanning: isScanning)
             }
             // B6：从规划页回来时，如果点了“开始引导”（isActive 为真），自动开始扫描
             .sheet(isPresented: $showRoutePlanner, onDismiss: {
@@ -190,6 +195,18 @@ struct ContentView: View {
                         .toolbar {
                             ToolbarItem(placement: .confirmationAction) {
                                 Button("关闭") { showGaussian = false }
+                            }
+                        }
+                }
+            }
+            .sheet(isPresented: $showSharp) {
+                NavigationStack {
+                    SharpEnhanceView()
+                        .navigationTitle("SHARP增强")
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement: .confirmationAction) {
+                                Button("关闭") { showSharp = false }
                             }
                         }
                 }
@@ -269,6 +286,11 @@ struct ContentView: View {
             }
             .onChange(of: confidenceColoring) { _, value in
                 AppPreferences.confidenceColoring = value
+            }
+            .onChange(of: depthFill) { _, value in
+                AppPreferences.depthFill = value
+                // 关开关即清估算层：关了还留着紫点在 3D 里只会误导
+                if !value { meshStore.clearDepthFill() }
             }
             .onChange(of: scanPageVisible) { _, visible in
                 recognizer.setPageVisible(visible)
@@ -892,6 +914,11 @@ struct ContentView: View {
                         // 稠密点太少，不藏入口。进页不自动生成
                         entryButton("高斯原型", icon: "sparkles", disabled: false) {
                             isScanning = false; showGaussian = true
+                        }
+                        // SHARP 离线增强：选照片上传云端生成高斯回手机看，
+                        // 不碰扫描数据；服务器地址/令牌在设置页
+                        entryButton("SHARP增强", icon: "wand.and.stars", disabled: false) {
+                            isScanning = false; showSharp = true
                         }
                     }
                     .disabled(isScanDataLocked)
@@ -2432,12 +2459,11 @@ enum ExportFormat {
     var isPLY: Bool { self == .ply || self == .plyCleaned || self == .plyDistanceColored }
 
     /// T8：真的写逐点颜色的格式（多半按「导出带颜色」开关，距离
-    /// 着色恒写色带），「带颜色」标注只对这些出现；XYZ 只有坐标、
-    /// OBJ/USDZ 不写顶点色
+    /// 着色恒写色带），「带颜色」标注只对这些出现；XYZ/OBJ 2026-12-24 起写顶点色；USDZ 不写
     var writesColor: Bool {
         switch self {
-        case .ply, .plyCleaned, .plyDistanceColored, .e57, .las, .pcd, .pts: return true
-        case .xyz, .obj, .usdz: return false
+        case .ply, .plyCleaned, .plyDistanceColored, .e57, .las, .pcd, .pts, .xyz, .obj: return true
+        case .usdz: return false
         }
     }
 }
@@ -2477,6 +2503,13 @@ struct SettingsView: View {
     var datasetRecording: Binding<Bool>
     var isScanDataLocked: Bool
     var confidenceBinding: Binding<Bool>
+    var depthFillBinding: Binding<Bool>
+    var isScanning: Bool
+    @State private var depthFillShareURLs: [URL] = []
+    @State private var showDepthFillShare = false
+    @State private var depthFillExportError = ""
+    @AppStorage("sharp.serverURL") private var sharpServerURL = ""
+    @AppStorage("sharp.token") private var sharpToken = ""
     @Environment(\.dismiss) private var dismiss
 
     init(trajectoryStore: TrajectoryStore, meshStore: MeshStore,
@@ -2488,7 +2521,9 @@ struct SettingsView: View {
          trajectoryRecording: Binding<Bool>,
          datasetRecording: Binding<Bool>,
          isScanDataLocked: Bool,
-         confidenceBinding: Binding<Bool>) {
+         confidenceBinding: Binding<Bool>,
+         depthFillBinding: Binding<Bool>,
+         isScanning: Bool) {
         self.trajectoryStore = trajectoryStore
         self.meshStore = meshStore
         self.arDiagnostics = arDiagnostics
@@ -2503,6 +2538,8 @@ struct SettingsView: View {
         self.datasetRecording = datasetRecording
         self.isScanDataLocked = isScanDataLocked
         self.confidenceBinding = confidenceBinding
+        self.depthFillBinding = depthFillBinding
+        self.isScanning = isScanning
     }
 
     var body: some View {
@@ -2583,6 +2620,58 @@ struct SettingsView: View {
                         .font(.footnote)
                         .foregroundColor(.secondary)
                 }
+                Section {
+                    Toggle("Depth Pro 2 补洞（估算层）", isOn: depthFillBinding)
+                    if depthFillBinding.wrappedValue {
+                        Button(meshStore.depthFillBusy
+                               ? "补洞推理中…" : "用最新关键帧补一帧") {
+                            meshStore.runDepthFill()
+                        }
+                        .disabled(meshStore.depthFillBusy || isScanning
+                                  || isScanDataLocked
+                                  || meshStore.fusionFrameCount == 0)
+                        if meshStore.depthFillPointCount > 0 {
+                            Button("单独导出估算层 PLY") {
+                                do {
+                                    let url = try Exporters.exportDepthFillPLY(
+                                        meshStore: meshStore)
+                                    depthFillShareURLs = [url]
+                                    depthFillExportError = ""
+                                    showDepthFillShare = true
+                                } catch {
+                                    depthFillExportError =
+                                        "导出失败：\(error.localizedDescription)"
+                                }
+                            }
+                            Button("清除估算层", role: .destructive) {
+                                meshStore.clearDepthFill()
+                            }
+                        }
+                        Text(meshStore.depthFillStatus)
+                            .font(.footnote).foregroundColor(.secondary)
+                        if !depthFillExportError.isEmpty {
+                            Text(depthFillExportError)
+                                .font(.footnote).foregroundColor(.red)
+                        }
+                    }
+                } header: {
+                    Text("补洞（离线单帧）")
+                } footer: {
+                    Text("停扫后手动补：拿最新融合关键帧照片跑 Depth Pro 2，深度尺度用同帧激光高置信像素锚定，残差或尺度异常整帧拦截不补；只补激光低置信区、限深 5 米。补出点是估算层（3D 稠密档紫色），不进尺寸测量、不混入默认导出，单独导出文件头会标明估算。关开关即清除估算层。")
+                }
+                Section {
+                    TextField("服务器地址", text: $sharpServerURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                    SecureField("访问令牌", text: $sharpToken)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                } header: {
+                    Text("SHARP增强（离线）")
+                } footer: {
+                    Text("选一张照片上传到云端 SHARP 生成高斯（约7分钟），瘦身到约20万个回手机看。云端是试用机、2027-03-15到期，断了不影响扫描本体。地址留空用内置地址；隧道重启地址会变，变了在这里改。")
+                }
                 Section("诊断") {
                     Text(arDiagnostics.text).font(.footnote).foregroundColor(.secondary)
                     Text(meshStore.denseInfo).font(.footnote).foregroundColor(.secondary)
@@ -2601,6 +2690,9 @@ struct SettingsView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("完成") { dismiss() }
                 }
+            }
+            .sheet(isPresented: $showDepthFillShare) {
+                ShareSheetMulti(items: depthFillShareURLs)
             }
         }
     }

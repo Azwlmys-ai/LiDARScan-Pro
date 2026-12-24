@@ -119,6 +119,11 @@ struct ModelViewerView: View {
                             .font(.caption2).foregroundColor(.secondary)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    if meshStore.depthFillPointCount > 0 && displayMode == 2 {
+                        Text("紫点 = Depth Pro 2 补洞估算层（\(meshStore.depthFillPointCount) 点，激光锚定尺度）；不是实测，不进尺寸与默认导出")
+                            .font(.caption2).foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                     if displayMode == 3 {
                         Text("融合：激光雷达几何＋照片贴图（推断生成）；稠密点云为原始实测")
                             .font(.caption2).foregroundColor(.secondary)
@@ -199,6 +204,9 @@ struct Model3DView: UIViewRepresentable {
         /// 同一代数取的 RGB-D 融合关键帧（采集侧上限 64 帧；
         /// 融合模型生成器再等距抽到 32 帧封顶，见 FusionModelBuilder）
         let fusionFrames: [FusionKeyframe]
+        /// Depth Pro 2 补洞估算层顶点（同代数取；稠密档紫色叠加，
+        /// 不进包围盒取景以外的任何真值口径，计数单独明说）
+        var estimateVertices: [SIMD3<Float>] = []
     }
 
     enum PreparedGeometry {
@@ -307,6 +315,7 @@ struct Model3DView: UIViewRepresentable {
                 // 融合帧和 dense/mesh 同一代数取：代数变了整份重取，
                 // 不让融合模型和点云跨两轮扫描拼在一起
                 let fusion = store.fusionSnapshot()
+                let estimate = store.depthFillSnapshot().map { $0.position }
                 if store.currentGeneration == generation {
                     source = SourceData(generation: generation,
                                         denseVertices: dense.vertices, denseColors: dense.colors,
@@ -314,7 +323,8 @@ struct Model3DView: UIViewRepresentable {
                                         tierText: "实测 \(dense.measured) · 估算 \(dense.estimated) · 猜测 \(dense.guessed)",
                                         meshVertices: mesh.vertices, meshNormals: mesh.normals,
                                         meshFaces: mesh.faces, meshColors: colors,
-                                        fusionFrames: fusion)
+                                        fusionFrames: fusion,
+                                        estimateVertices: estimate)
                 }
             }
             guard let source else { return }
@@ -498,8 +508,18 @@ struct Model3DView: UIViewRepresentable {
                 vs.append(v); cs.append(palette[i])
             }
             if vs.isEmpty { vs = source.denseVertices; cs = palette }
-            boundsPts = vs
-            drawn = fallbackPrefix + "稠密 \(vs.count) 点"
+            // 补洞估算层紫色叠加（同裁剪口径；计数单独明说，
+            // 不混进稠密实测点数）。包围盒只按实测点算，估算点
+            // 若有飞点不许把取景撑爆。
+            var estimateShown = 0
+            for v in source.estimateVertices {
+                if let center0, simd_distance(v, center0) > cropRadius { continue }
+                vs.append(v); cs.append(DepthPro2Config.displayColor)
+                estimateShown += 1
+            }
+            boundsPts = Array(vs.prefix(vs.count - estimateShown))
+            drawn = fallbackPrefix + "稠密 \(vs.count - estimateShown) 点"
+                + (estimateShown > 0 ? " · 估算层 \(estimateShown) 点（紫）" : "")
                 + (selection.confidenceColoring ? " · " + source.tierText : "")
             geometry = .dense(vertices: vs, colors: cs)
         } else if source.meshVertices.count >= 3, source.meshFaces.count >= 3 {
@@ -532,11 +552,17 @@ struct Model3DView: UIViewRepresentable {
             geometry = .mesh(vertices: vs, faces: fs, colors: cs, normals: ns)
         } else if !source.denseVertices.isEmpty {
             boundsPts = source.denseVertices
+            var vs = source.denseVertices
+            var cs = selection.confidenceColoring
+                ? source.denseTierColors : source.denseColors
+            for v in source.estimateVertices {
+                vs.append(v); cs.append(DepthPro2Config.displayColor)
+            }
             drawn = fallbackPrefix + "稠密 \(source.denseVertices.count) 点"
+                + (source.estimateVertices.isEmpty ? ""
+                   : " · 估算层 \(source.estimateVertices.count) 点（紫）")
                 + (selection.confidenceColoring ? " · " + source.tierText : "")
-            geometry = .dense(vertices: source.denseVertices,
-                              colors: selection.confidenceColoring
-                                  ? source.denseTierColors : source.denseColors)
+            geometry = .dense(vertices: vs, colors: cs)
         } else {
             return nil
         }

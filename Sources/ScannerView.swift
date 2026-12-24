@@ -1601,12 +1601,15 @@ struct ScannerView: UIViewRepresentable {
             // 轨迹只记真扫描帧（扫描页开始扫描或照片比对本页实时扫描）：
             // 偏好恢复为开时，路线/AR 页开着会话也不能提前采样/定原点。
             // isScanningNow 同时挡保存取图与已保存 AR 占用。
-            if SharedARSession.shared.isScanningNow {
+            // 航向配准冻结期位姿是暂定航向：轨迹停记（留缺口）、路线
+            // 停更，Δδ 落定后再记，免得暂定航向的位姿入档拧轨迹
+            if SharedARSession.shared.isScanningNow,
+               !meshStore.isHeadingRegistrationPending {
                 trajectoryStore?.record(
                     frame: frame,
                     correctedTransform: meshStore.correctedCameraTransform(raw: frame.camera.transform))
             }
-            if let planner = routePlanner {
+            if let planner = routePlanner, !meshStore.isHeadingRegistrationPending {
                 planner.update(cameraTransform: meshStore.correctedCameraTransform(raw: frame.camera.transform))
             }
             // 扫描中约 1 秒给附近已有块补一次色（后台队列，不卡预览）

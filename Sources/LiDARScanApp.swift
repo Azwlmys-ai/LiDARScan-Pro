@@ -22,6 +22,7 @@ enum AppPreferences {
         static let blueGrid = "settings.v1.blueGrid"
         static let demoSplit = "settings.v1.demoSplit"
         static let confidenceColoring = "settings.v1.confidenceColoring"
+        static let depthFill = "settings.v1.depthFill"
         static let calibrationKind = "settings.v1.calibrationKind"
         static let calibrationValue = "settings.v1.calibrationValue"
         static let trajectorySampleInterval = "settings.v1.trajectorySampleInterval"
@@ -125,6 +126,12 @@ enum AppPreferences {
     static var confidenceColoring: Bool {
         get { bool(Key.confidenceColoring, default: false) }
         set { set(newValue, Key.confidenceColoring) }
+    }
+    /// Depth Pro 2 补洞（2026-12-24）：默认关，入口在设置页；只存开关。
+    /// 补出的是估算层，单独存/单独显示/单独导出，不进尺寸真值链。
+    static var depthFill: Bool {
+        get { bool(Key.depthFill, default: false) }
+        set { set(newValue, Key.depthFill) }
     }
     /// 已知尺寸校准（2026-12-22）：kind 0 无 / 1 真层高 / 2 真墙长，
     /// value 米。只存用户量好的一个数，不存扫描数据
